@@ -1,197 +1,78 @@
-<p align="center">
-  <a href="https://chivgent-web.vercel.app/">
-    <img src="docs/assets/chivgent-leaf-mark.png" width="88" alt="chivgent website">
-  </a>
-</p>
-
 <div align="center">
+  <a href="https://chivgent-web.vercel.app/"><img src="docs/assets/chivgent-leaf-mark.png" width="80" alt="chivgent website"></a>
 
 # chivgent
 
 ### A coding agent in your terminal.
 
-The same category as Claude Code and Codex. You bring the model.
+The same category as [Claude Code](https://code.claude.com) and [Codex](https://github.com/openai/codex). You bring the model.
 
-[![npm](https://img.shields.io/npm/v/chivgent?color=111111)](https://www.npmjs.com/package/chivgent)
-[![CI](https://img.shields.io/github/actions/workflow/status/chivopic/chivgent/ci.yml?label=CI&color=111111)](https://github.com/chivopic/chivgent/actions/workflows/ci.yml)
-![Node.js >=22](https://img.shields.io/badge/Node.js-%3E%3D22-111111)
-[![License](https://img.shields.io/badge/license-MIT-111111)](LICENSE)
+[![npm](https://img.shields.io/npm/v/chivgent?color=111111)](https://www.npmjs.com/package/chivgent) [![CI](https://img.shields.io/github/actions/workflow/status/chivopic/chivgent/ci.yml?label=CI&color=111111)](https://github.com/chivopic/chivgent/actions/workflows/ci.yml) ![Node.js >=22](https://img.shields.io/badge/Node.js-%3E%3D22-111111) [![License](https://img.shields.io/badge/license-MIT-111111)](LICENSE)
 
 **[Website ↗](https://chivgent-web.vercel.app/)** · [Architecture](docs/architecture.md) · [Shell](docs/shell-sandbox.md) · [Sign in](docs/subscription-oauth.md) · **English** · [简体中文](README.zh-CN.md)
 
 </div>
 
-chivgent is a local agent for the directory you have open. The category is the one [Claude Code](https://code.claude.com) and [Codex](https://github.com/openai/codex) occupy: read the project, change it, run it, and come back to the session. The model is yours. An API key, or a ChatGPT or xAI subscription.
-
-The default that category expects is auto mode. Ordinary reads, workspace edits, and sandboxed commands proceed. The agent asks when a command needs outbound network access or broad host file access. Here that policy is `workspace`. It is not a second model reviewing each action, and it is not a bypass. Local interactive rich-TUI sessions start in Ask for me unless a permission mode or legacy capability flag was selected; file changes and commands require approval. Shift+Tab cycles through Plan, Auto mode, and Ask for me. Headless, simple, and remote starts keep their existing defaults.
-
-## Desktop — In development
-
-The desktop app brings project conversations, streaming responses, and tool activity into a local workspace. Build and launch it with `npm run desktop:dev`. Each run defaults to **read-only**; you can choose **ask-first** to approve each file change, or **workspace** to allow file changes inside the selected project. These modes control file tools only: Shell and command execution are not enabled. The permission choice applies to the current run and resets to read-only after restart. Follow the [current behavior and limits](docs/desktop-architecture.md).
-
-![chivgent Desktop development preview showing the clean workspace for the chivopic sample project.](product-media/desktop/01-workspace.png)
-
-*Development preview using the chivopic sample project.*
+chivgent is a local coding agent for your current directory: read the project, edit files, run sandboxed commands, and resume sessions using your own API key or ChatGPT/xAI subscription.
 
 ## Getting started
 
-You need Node.js 22 or newer.
+Requires Node.js 22+. First run opens provider setup if no model is configured (or export an API key / run `/login`).
 
 ```bash
-npm install -g chivgent
+npm install -g chivgent                                          # or macOS/Linux: curl -fsSL https://chivgent-web.vercel.app/install.sh | bash
+cd /path/to/project && chivgent                                  # interactive rich TUI (update later: chivgent update)
+chivgent "Where is the entry point?"                             # read-only one-shot
+chivgent --permission-mode workspace "Run tests and fix them"    # workspace edits + sandboxed shell
+chivgent --provider deepseek "Explain src/"                      # choose provider
+chivgent --continue                                              # resume last session here
 ```
 
-Or, on macOS/Linux, use the [official website installer](https://chivgent-web.vercel.app/install.sh). It still requires Node.js 22+ and npm; it installs the same npm package, without using `sudo` or changing your shell configuration.
+## Permissions & safety
 
-```bash
-curl -fsSL https://chivgent-web.vercel.app/install.sh | bash
-```
-
-This runs a script from the Internet. To inspect it first, download it with `curl -fsSLo install.sh https://chivgent-web.vercel.app/install.sh`, read it, then run `bash install.sh`. If npm's global bin directory is missing from PATH, the installer shows the directory to add.
-
-
-Already installed? `chivgent update --check`, then `chivgent update`.
-
-Start it in the project.
-
-```bash
-cd /path/to/project
-chivgent
-```
-
-If chivgent needs a model connection, it opens Provider setup before the first prompt. Choose a Provider and enter an API key, or use subscription sign-in with OpenAI or xAI. DeepSeek is marked **Recommended**. You can also export a key before starting. [Terminal setup](docs/tui.md).
-
-```bash
-export OPENAI_API_KEY="your-api-key"
-```
-
-Run `/login` to open setup again. [Subscription sign-in](docs/subscription-oauth.md).
-
-```bash
-chivgent "Where is the entry point?"                     # reads, then answers
-chivgent --permission-mode workspace "Run tests and fix them"
-chivgent --permission-mode ask-first "Review this project"
-chivgent --allow-writes "Rename sayHi to greet"         # older flag, not with a mode
-chivgent --allow-shell "Run the tests"                  # asks, then Seatbelt or Docker
-chivgent --provider deepseek "Explain src/"
-chivgent                                                 # rich TUI in a local interactive terminal
-chivgent --simple                                        # append-only interface
-chivgent --tui                                           # explicitly request the rich TUI
-chivgent --web-search https://search.example.com "What changed in Node.js 24?"
-chivgent --continue                                      # last session in this directory
-```
-
-## Modes
-
-| Mode | What proceeds | This build |
+| Mode | Allowed automatically | How to enter |
 | --- | --- | --- |
-| `workspace` | Workspace edits and sandboxed commands. Network stays off unless a command requests `scope: "network"` and gets one-command approval. Broad host file access uses `scope: "host"` and its own approval. | Auto mode in the TUI cycle, or `--permission-mode workspace`. |
-| `ask-first` | Reads. Each file change and each command asks. No answer means no action. | Ordinary local rich-TUI start, or `--permission-mode ask-first`. |
-| `unrestricted` | Shell commands run with broad host file access and network, inside the OS sandbox. File tools stay in the workspace. | Explicit opt-in. |
-| none | Reads. Writes and shell wait for a flag. Commands need interactive approval or explicit approval-all. | `--simple`, headless, and remote starts unless a mode or legacy flag is selected. |
+| `ask-first` | Reads only; every write and shell command asks | Default for local rich TUI, or `--permission-mode ask-first` |
+| `workspace` | Workspace edits and network-off sandboxed shell (`scope: "network"` / `"host"` ask once) | `Shift+Tab` Auto mode in TUI, or `--permission-mode workspace` |
+| `unrestricted` | Sandboxed shell with broad host access and network; file tools stay in workspace | `--permission-mode unrestricted` |
+| read-only | Reads only; writes and shell require `--allow-writes` / `--allow-shell` | Default for `--simple`, headless, and remote starts |
 
-`--permission-mode` replaces the flags for this process. It cannot be combined with `--allow-writes`, `--allow-shell`, `--approve-all-shell`, or `--shell-network`, and it cannot be used with `--serve` or `--connect`. `/permissions` inspects or changes the mode, only in a session that started with one. The choice is not saved in the transcript. Resuming a session uses the mode you selected at startup, not a broader one from last time.
+`--permission-mode` is process-local (never restored on resume) and cannot be combined with legacy capability flags (`--allow-writes`, `--allow-shell`, `--approve-all-shell`, `--shell-network`) or `--serve`/`--connect`. `/plan` forces read-only planning.
 
-`/plan` is separate. It keeps the agent on read tools and a plan. Writes, shell, and extension tools stay blocked even if the model asks for them.
+- **Workspace-bound files:** rejects `..`, symlinks, and credential paths.
+- **Fail-closed sandbox:** Seatbelt (macOS) or Docker (Linux) with no unsandboxed fallback and no native Windows shell; non-interactive/served commands require `--approve-all-shell`.
+- **Trust & storage:** extensions run JS in-process (prompted once per directory); keys, logs, and `--serve` Unix sockets are owner-only. See [Shell safety](docs/shell-sandbox.md).
 
-## Web search
+## Providers & web search
 
-With a signed-in DeepSeek model on the official endpoint, launch `chivgent` and ask your question. Web search runs as needed without approval. Use `--no-web-search` to turn it off for the process. See [web search](docs/web-search.md).
-
-To use a SearXNG endpoint, supply its URL.
-
-```bash
-CHIVGENT_WEB_SEARCH_TOKEN=… chivgent --web-search https://search.example.com
-```
-
-## How it fits together
-
-You type in the terminal. chivgent calls the provider you picked. File tools stay inside the current directory. The shell runs in a sandbox and does not receive your provider keys. On the default start, the shell is off until you turn it on. Truncated shell output can be read by its session output ID with `read_shell_output`; the ID is not a file path and expires with its session.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/fit-dark.svg">
-  <img src="docs/assets/fit-light.svg" width="920" alt="The default start: you, chivgent, the provider you picked, this directory, and a sandbox only if shell is on.">
-</picture>
-
-## What it can touch
-
-This is the build, not the auto-style default above.
-
-| | How | What it can reach |
-| --- | --- | --- |
-| Read the project | on | This directory. Ignored, generated, and credential paths are skipped. |
-| Change files | `--allow-writes` | Files inside the workspace. An edit has to match exactly, and it is written atomically. |
-| Run a command | `--allow-shell` | Seatbelt on macOS, Docker elsewhere. Network is off. Each command requires confirmation. |
-| Search the web | `--web-search URL\|deepseek` | Select a backend explicitly. `--approve-web-search` approves its queries for this process. Automatic DeepSeek Search is available without flags. |
-| Pick a policy | `--permission-mode` | `ask-first`, `workspace`, or `unrestricted`. Replaces the flags for this process. |
-
-You pay the provider you picked, at their prices. chivgent shows token counts; it does not convert them into costs.
-
-## Providers
-
-| Provider | `--provider` | Key | Model |
+| Provider | `--provider` | Env key | Default model |
 | --- | --- | --- | --- |
-| OpenAI, Responses API | `openai` (default) | `OPENAI_API_KEY` | `gpt-5.6` |
+| OpenAI (Responses API) | `openai` (default) | `OPENAI_API_KEY` | `gpt-5.6` |
 | DeepSeek | `deepseek` | `DEEPSEEK_API_KEY` | `deepseek-flash` |
-| Any compatible endpoint | `openai-compatible` | `OPENAI_API_KEY` and `OPENAI_BASE_URL` | set `OPENAI_MODEL` |
-| OpenRouter | `openrouter` | `OPENROUTER_API_KEY` | set `OPENROUTER_MODEL` |
-| Groq | `groq` | `GROQ_API_KEY` | set `GROQ_MODEL` |
-| xAI | `xai` | `XAI_API_KEY` | set `XAI_MODEL` |
-| Moonshot | `moonshot` | `MOONSHOT_API_KEY` | set `MOONSHOT_MODEL` |
+| OpenAI-compatible | `openai-compatible` | `OPENAI_API_KEY` + `OPENAI_BASE_URL` | `OPENAI_MODEL` |
+| OpenRouter / Groq / xAI / Moonshot | `openrouter` \| `groq` \| `xai` \| `moonshot` | `<NAME>_API_KEY` | `<NAME>_MODEL` |
 
-`--model` overrides the model variable. Keys resolve in this order: `--api-key`, then the environment variable, then `~/.chivgent/auth.json`. A custom base URL receives your key and your prompts. Point it only at an endpoint you trust.
+`--model` overrides the model variable; keys resolve as `--api-key` → env var → `~/.chivgent/auth.json`. See [compatible providers](docs/architecture.md#openai-compatible-providers) and [subscription sign-in](docs/subscription-oauth.md).
 
-A compatible endpoint must implement `POST /chat/completions` with tool calling. Changing the base URL does not guarantee full compatibility. [Architecture](docs/architecture.md#openai-compatible-providers).
+**Web search:** automatic with a signed-in official DeepSeek model (`--no-web-search` disables), or use SearXNG via `--web-search <url>` (`CHIVGENT_WEB_SEARCH_TOKEN`). See [Web search](docs/web-search.md).
 
-## A session you can come back to
+## Sessions
 
-Run `chivgent` with no question for an interactive session. It is saved under `~/.chivgent/sessions`. `--continue` resumes the latest one in this directory. `/resume` lists the others, and only opens sessions from here.
+Interactive terminals default to the rich TUI (`Shift+Tab` cycles Plan → Auto mode → Ask for me; `--simple` for append-only). Sessions save under `~/.chivgent/sessions` (`--continue`, `/resume`, `/compact`, `/status`, `/help`). See [TUI](docs/tui.md) and [Context management](docs/architecture.md#context-management).
 
-`/compact` summarizes older turns and keeps the full transcript to resume later. `/status` shows the model, the permissions, and token usage. `/help` lists the rest.
+## Desktop (in development)
 
-Local interactive terminals use the rich TUI by default. `--simple` selects the append-only interface; `--tui` remains available to request the rich TUI explicitly, including when stdout is redirected. Piped input or output, JSON, one-shot runs, `--serve`, and `--connect` keep their existing simple output. `TERM=dumb` selects the simple interface; `NO_COLOR` keeps the rich TUI and disables color. Without legacy capability flags or an explicit permission mode, rich TUI sessions start in Ask for me. Shift+Tab at the idle inline prompt cycles Plan → Auto mode → Ask for me; the footer shows the active provider and model on the left, then the current mode. The compact welcome shows the workspace path and omits the session ID, the provider, and the model; use `/session` or `/status` for full session details. `/help` lists commands and keyboard controls. Explicit `--permission-mode` choices and legacy capability flags retain their behavior. [TUI](docs/tui.md). A long session stays within the context window by summarizing older turns and keeping the list of files read and changed. [Context](docs/architecture.md#context-management).
-The built-in `question` tool lets the local simple REPL and rich TUI collect structured choices or free text, then continue the same run. Cancelling a question is separate from cancelling the run; answers collect requirements and do not authorize writes or shell commands. Headless, remote, and Desktop runs report the question channel as unavailable immediately; Desktop has no question UI. [Question flow](docs/architecture.md#structured-questions).
+An Electron app (`npm run desktop:dev`) runs the same local agent with project chats, streaming output, and file modes (`read-only` default, `ask-first`, or `workspace`; no shell yet, API key required). See [Desktop behavior and limits](docs/desktop-architecture.md).
 
-In its inline editor, type `/` to browse registered commands or keep typing to filter them. Use ↑/↓ to choose a command, then Tab or Enter to fill it into the draft; submit it with Enter afterward. A mouse click fills a visible command, and the wheel browses the menu. Wheel up over the transcript scrolls the terminal's own scrollback; the composer takes the mouse back on the next key. Esc closes the menu and keeps the draft. Fully typed commands still run with one Enter. `/login NAME` goes straight to API key entry for that Provider.
+![chivgent Desktop development preview](product-media/desktop/01-workspace.png)
 
-## Boundaries
+## Docs & development
 
-- Paths outside the workspace are rejected, including `..` and symlink escapes. Common credential paths are denied. Tool output is capped.
-- Without a mode or legacy flag, `--simple`, headless, and remote starts retain the read-only default. A local rich-TUI start selects `ask-first` for that process unless a legacy capability flag was given. `--allow-shell` needs interactive approval; non-interactive commands are denied unless `--approve-all-shell` was set. A served session denies commands unless you also pass `--approve-all-shell`. If the sandbox cannot start, the command does not run unsandboxed.
-- `workspace` runs workspace edits and sandboxed commands on its own. A command can request one-time approval for outbound network access or broad host file access. `unrestricted` is the explicit opt-in for broad host access and network. Neither is saved with the session. [Shell safety](docs/shell-sandbox.md).
-- The macOS sandbox can still read files your user can read. It restricts writes and network access. It is not confidentiality isolation.
-- There is no per-command allowlist, and no native Windows shell. `workspace` is not the start mode of this build.
-- Extensions are JavaScript in the chivgent process. Trusting a project means letting its authors run code as you. chivgent prompts once per directory, and does not load extensions when there is no terminal to prompt.
-- Keys, subscription credentials, and session logs are owner-only and stored in plain text. Logs contain prompts, answers, and file excerpts.
-- `--serve` puts the session on a Unix socket in an owner-only directory. Anyone who can open the socket gets every capability the server started with. There is no TCP listener.
-
-Work on committed code. Use a copy for a repository you do not trust.
-
-This repository also has an Electron desktop app. It opens a project through the native folder picker and runs the same Agent with a configured Provider. If no model is configured, choose DeepSeek and paste an API key in the startup form. Connect, then select a project folder to start chatting. Use Settings to manage Providers and models. The Node host stores desktop profiles in the app userData directory with owner-only file permissions; they are separate from CLI `auth.json`. Renderer state and session history never receive saved keys. New DeepSeek keys are encrypted with the system credential store and take priority for Desktop DeepSeek requests. Other credentials keep their existing precedence. Each run defaults to read-only; you can instead choose ask-first approval for each file change or workspace writes inside the selected project. Shell and command execution remain disabled, and the permission mode is not restored after restart. Desktop does **not** read `oauth.json` or refresh subscription OAuth tokens. If you signed in using only `/login oauth`, configure an API key before using Desktop. Verify the endpoint before sending project content. Desktop keeps one conversation per project, restores the current run after a window refresh, and loads saved history after restart for the user to continue. Interrupted runs are marked unknown and are never automatically replayed; full history navigation and CLI-session import are still pending. For the offline demo, set `CHIVGENT_DESKTOP_DEMO=1`. Build and run the app with `npm run desktop:dev`; local offline real-adapter verification uses `npm run desktop:build && node apps/desktop/scripts/verify-readonly.mjs --allow-ui` and opens a visible window. Repeated GUI verification runs in CI under Xvfb. [Desktop behavior and limits](docs/desktop-architecture.md).
-
-## Documentation
-
-| | |
-| --- | --- |
-| [Architecture](docs/architecture.md) | The loop, providers, context, and where the source lives |
-| [Shell safety](docs/shell-sandbox.md) | Seatbelt, Docker, and what a command can still read |
-| [Web search](docs/web-search.md) | The configured backend, per-query consent, privacy, and bounds |
-| [Subscription sign-in](docs/subscription-oauth.md) | ChatGPT and xAI: what is stored, and what a key still does |
-| [TUI](docs/tui.md) | The live region, the editor, and diff review |
-| [Evals](docs/evals.md) | Whether the agent finishes the task, separate from the unit tests |
-| [Extensions and remote sessions](docs/extensions-and-remote.md) | Tools you add, and attaching another terminal |
-
-## Development
+- [Architecture](docs/architecture.md) · [Shell safety](docs/shell-sandbox.md) · [Web search](docs/web-search.md) · [Subscription sign-in](docs/subscription-oauth.md)
+- [TUI](docs/tui.md) · [Desktop](docs/desktop-architecture.md) · [Evals](docs/evals.md) · [Extensions & remote](docs/extensions-and-remote.md)
 
 ```bash
-git clone https://github.com/chivopic/chivgent.git
-cd chivgent
-npm install
-npm test
+git clone https://github.com/chivopic/chivgent.git && cd chivgent && npm install && npm test
 ```
 
-Tests use scripted model clients and do not spend API credits. Issues and focused pull requests are welcome. Keep provider-specific types in `src/providers/`, so the agent does not depend on a vendor SDK.
-
-## License
-
-[MIT](LICENSE)
+Tests use scripted model clients (no API credits). Licensed under [MIT](LICENSE).
