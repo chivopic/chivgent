@@ -10,6 +10,8 @@ const MAX_DIFF_BYTES = 256 * 1024;
 const MAX_PREVIEW_BYTES = 128 * 1024;
 const MAX_UNTRACKED_FILES = 500;
 const MAX_DIFF_FILES = 500;
+const PREVIEW_CONCURRENCY = 16;
+const UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
 
 export type UntrackedReview = WorkspaceReviewFile;
 export type WorkspaceReview = WorkspaceReviewData;
@@ -28,9 +30,25 @@ export async function readWorkspaceReview(workspace: string): Promise<WorkspaceR
     readDiff(root, ["diff", "--cached"]), readDiff(root, ["diff"]), listUntracked(root),
   ]);
   const truncated = paths.length > MAX_UNTRACKED_FILES;
-  const untracked: UntrackedReview[] = [];
-  for (const path of paths.slice(0, MAX_UNTRACKED_FILES)) untracked.push(await preview(root, path));
+  const limited = paths.slice(0, MAX_UNTRACKED_FILES);
+  const untracked = await mapBounded(limited, PREVIEW_CONCURRENCY, (path) => preview(root, path));
   return { kind: "git", staged, unstaged, untracked, truncated };
+}
+
+async function mapBounded<T, R>(items: readonly T[], concurrency: number, worker: (item: T) => Promise<R>): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  const workerCount = Math.min(concurrency, items.length);
+  let cursor = 0;
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    while (true) {
+      const index = cursor;
+      if (index >= items.length) return;
+      cursor = index + 1;
+      results[index] = await worker(items[index]!);
+    }
+  }));
+  return results;
 }
 
 async function readDiff(root: string, args: string[]): Promise<string> {
@@ -69,7 +87,7 @@ async function preview(root: string, path: string): Promise<UntrackedReview> {
     const after = await handle.stat();
     if (!after.isFile()) return { path, kind: "unsafe" };
     if (after.size > MAX_PREVIEW_BYTES) return { path, kind: "too-large" };
-    const bounded = Buffer.alloc(MAX_PREVIEW_BYTES + 1);
+    const bounded = Buffer.allocUnsafe(Math.min(after.size + 1, MAX_PREVIEW_BYTES + 1));
     let bytesRead = 0;
     while (bytesRead < bounded.length) {
       const result = await handle.read(bounded, bytesRead, bounded.length - bytesRead, bytesRead);
@@ -79,7 +97,7 @@ async function preview(root: string, path: string): Promise<UntrackedReview> {
     if (bytesRead > MAX_PREVIEW_BYTES) return { path, kind: "too-large" };
     const bytes = bounded.subarray(0, bytesRead);
     if (bytes.includes(0)) return { path, kind: "binary" };
-    try { return { path, kind: "text", content: new TextDecoder("utf-8", { fatal: true }).decode(bytes) }; }
+    try { return { path, kind: "text", content: UTF8_DECODER.decode(bytes) }; }
     catch { return { path, kind: "binary" }; }
   } catch (error: unknown) {
     if (error instanceof WorkspaceError) return { path, kind: "unsafe" };

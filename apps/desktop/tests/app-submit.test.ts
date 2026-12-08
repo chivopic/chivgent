@@ -22,6 +22,9 @@ vi.mock("react", async () => {
       const [ref] = useState(() => ({ current: initial }));
       return ref;
     },
+    useCallback<T extends (...args: any[]) => any>(fn: T) { return fn; },
+    useMemo<T>(factory: () => T) { return factory(); },
+    memo<T>(component: T) { return component; },
     useEffect(effect: () => void) { if (!hooks.mounted) hooks.effects.push(effect); },
     useLayoutEffect() {},
   };

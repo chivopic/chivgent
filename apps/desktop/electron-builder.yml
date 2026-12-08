@@ -6,6 +6,11 @@ directories:
 files:
   - out/**
   - package.json
+extraResources:
+  - from: resources/icon.ico
+    to: icon.ico
+  - from: resources/icon.png
+    to: icon.png
 asar: true
 asarUnpack:
   - out/host/**
@@ -19,3 +24,22 @@ mac:
     - target: dir
       arch:
         - arm64
+win:
+  icon: resources/icon.ico
+  signExecutable: false
+  target:
+    - target: dir
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+portable:
+  artifactName: chivgent-${version}-win-${arch}-portable.${ext}
+linux:
+  icon: resources/icon.png
+  category: Development
+  target:
+    - target: dir
+      arch:
+        - x64

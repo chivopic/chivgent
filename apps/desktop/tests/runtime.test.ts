@@ -19,6 +19,22 @@ function temporaryProject(): string {
   return root;
 }
 
+function canCreateFileSymlink(): boolean {
+  if (process.platform !== "win32") return true;
+  const dir = mkdtempSync(join(tmpdir(), "chivgent-symlink-probe-"));
+  try {
+    const target = join(dir, "t.txt");
+    writeFileSync(target, "x");
+    symlinkSync(target, join(dir, "l.txt"));
+    return true;
+  } catch {
+    return false;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+const supportsFileSymlink = canCreateFileSymlink();
+
 function fixture() {
   const root = temporaryProject();
   const first = join(root, "first project 中文");
@@ -28,7 +44,7 @@ function fixture() {
   writeFileSync(join(first, "facts.txt"), "first-project-fact\n");
   writeFileSync(join(second, "facts.txt"), "second-project-fact\n");
   writeFileSync(join(root, "outside.txt"), "outside-secret\n");
-  symlinkSync(join(root, "outside.txt"), join(first, "escape.txt"));
+  if (supportsFileSymlink) symlinkSync(join(root, "outside.txt"), join(first, "escape.txt"));
   const messages: HostToMain[] = [];
   const requests: LLMRequest[] = [];
   let call = 0;
@@ -194,14 +210,14 @@ describe("desktop real runtime", () => {
     expect(read).toContainEqual(expect.objectContaining({ event: expect.objectContaining({
       type: "tool_execution_end", content: expect.stringContaining("first-project-fact"), isError: false,
     }) }));
-    for (const prompt of ["escape", "symlink"]) {
+    for (const prompt of supportsFileSymlink ? ["escape", "symlink"] : ["escape"]) {
       const events = await run(f.service, f.messages, prompt, prompt);
       expect(events).toContainEqual(expect.objectContaining({ event: expect.objectContaining({
         type: "tool_execution_end", content: expect.stringContaining("escapes the workspace"), isError: true,
       }) }));
       expect(JSON.stringify(events)).not.toContain("outside-secret");
     }
-    expect(readdirSync(f.first).sort()).toEqual(["escape.txt", "facts.txt"]);
+    expect(readdirSync(f.first).sort()).toEqual(supportsFileSymlink ? ["escape.txt", "facts.txt"] : ["facts.txt"]);
     expect(readdirSync(f.root).sort()).toEqual(["first project 中文", "outside.txt", "second"]);
     await f.service.shutdown();
   });

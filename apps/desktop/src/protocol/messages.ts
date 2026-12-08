@@ -348,6 +348,18 @@ export function isHostToMain(value: unknown): value is HostToMain {
   }
   const record = value as Record<string, unknown>;
   switch (record.type) {
+    case "event":
+      return (
+        isRequestId(record.hostInstanceId) &&
+        isRequestId(record.sessionId) &&
+        isRequestId(record.runId) &&
+        typeof record.sequence === "number" &&
+        Number.isSafeInteger(record.sequence) &&
+        record.sequence > 0 &&
+        typeof record.event === "object" &&
+        record.event !== null &&
+        typeof (record.event as { type?: unknown }).type === "string"
+      );
     case "initialized":
       return (
         isRequestId(record.requestId) &&
@@ -393,18 +405,6 @@ export function isHostToMain(value: unknown): value is HostToMain {
       return isRequestId(record.hostInstanceId) && isRequestId(record.sessionId) && isRequestId(record.runId) && isRequestId(record.approvalId) && typeof record.action === "string" && typeof record.context === "string";
     case "error":
       return typeof record.code === "string" && typeof record.message === "string";
-    case "event":
-      return (
-        isRequestId(record.hostInstanceId) &&
-        isRequestId(record.sessionId) &&
-        isRequestId(record.runId) &&
-        typeof record.sequence === "number" &&
-        Number.isSafeInteger(record.sequence) &&
-        record.sequence > 0 &&
-        typeof record.event === "object" &&
-        record.event !== null &&
-        typeof (record.event as { type?: unknown }).type === "string"
-      );
     default:
       return false;
   }

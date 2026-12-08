@@ -10,7 +10,9 @@
     "dev": "npm run build:host && electron-vite dev",
     "typecheck": "tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.web.json --noEmit",
     "build": "npm run typecheck && electron-vite build && npm run build:host",
-    "pack": "npm run build && CSC_IDENTITY_AUTO_DISCOVERY=false electron-builder --mac dir --publish never",
+    "pack": "npm run build && node scripts/pack.mjs",
+    "pack:win": "npm run build && node scripts/pack.mjs --win dir portable --publish never",
+    "pack:mac": "npm run build && node scripts/pack.mjs --mac dir --publish never",
     "test": "vitest run",
     "preview": "npm run build:host && electron-vite preview",
     "verify:packaged": "node scripts/verify-packaged.mjs"

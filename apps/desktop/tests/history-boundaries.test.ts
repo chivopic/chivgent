@@ -82,6 +82,22 @@ afterEach(() => {
   for (const dir of roots.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
+function canCreateFileSymlink(): boolean {
+  if (process.platform !== "win32") return true;
+  const dir = mkdtempSync(join(tmpdir(), "chivgent-symlink-probe-"));
+  try {
+    const target = join(dir, "t.txt");
+    writeFileSync(target, "x");
+    symlinkSync(target, join(dir, "l.txt"));
+    return true;
+  } catch {
+    return false;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+const supportsFileSymlink = canCreateFileSymlink();
+
 describe("desktop history recovery boundaries", () => {
   it("recovers a lock only after its owner process has exited", () => {
     const dir = fixture();
@@ -202,7 +218,7 @@ describe("desktop history recovery boundaries", () => {
     expect(readFileSync(path, "utf8")).toBe(original);
   });
 
-  it.each(["dangling", "existing"])("does not trust a %s marker symlink", (target) => {
+  it.skipIf(!supportsFileSymlink).each(["dangling", "existing"])("does not trust a %s marker symlink", (target) => {
     const dir = fixture();
     const path = join(dir, `${sessionId}.jsonl`);
     const original = line(run) + line({ ...run, status: "completed" });
@@ -216,7 +232,7 @@ describe("desktop history recovery boundaries", () => {
     expect(readFileSync(path, "utf8")).toBe(original);
   });
 
-  it.each(["dangling", "existing"])("does not trust a %s history log symlink", (target) => {
+  it.skipIf(!supportsFileSymlink).each(["dangling", "existing"])("does not trust a %s history log symlink", (target) => {
     const dir = fixture();
     const linkTarget = join(dir, "log-target");
     if (target === "existing") writeFileSync(linkTarget, line(run));
@@ -246,7 +262,7 @@ describe("desktop history recovery boundaries", () => {
     expect(readFileSync(path, "utf8")).toBe(original);
   });
 
-  it("fails closed when syncing the marker directory fails before the log write", () => {
+  it.skipIf(process.platform === "win32")("fails closed when syncing the marker directory fails before the log write", () => {
     const dir = fixture();
     const path = join(dir, `${sessionId}.jsonl`);
     const history = open(dir);
@@ -264,7 +280,7 @@ describe("desktop history recovery boundaries", () => {
     expect(readFileSync(path, "utf8")).toBe(original);
   });
 
-  it("commits at log fsync without claiming that marker removal was directory-synced", () => {
+  it.skipIf(process.platform === "win32")("commits at log fsync without claiming that marker removal was directory-synced", () => {
     const dir = fixture();
     const path = join(dir, `${sessionId}.jsonl`);
     const history = open(dir);

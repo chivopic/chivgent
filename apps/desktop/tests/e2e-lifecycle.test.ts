@@ -76,7 +76,7 @@ describe("Electron E2E teardown", () => {
     expect(ownerCloseAt).toBeGreaterThanOrEqual(ownerExitAt);
   });
 
-  it("bounds a prevented quit and reaps the fixture host and Electron owner", async () => {
+  it.skipIf(process.platform === "win32")("bounds a prevented quit and reaps the fixture host and Electron owner", async () => {
     const root = mkdtempSync(join(tmpdir(), "chivgent-e2e-teardown-")); roots.push(root);
     const hostPidFile = join(root, "host.pid");
     const host = child();
@@ -128,7 +128,7 @@ describe("Electron E2E teardown", () => {
     expect(electron.signalCode).toBe("SIGTERM");
   });
 
-  it("uses SIGKILL and awaits process close when Electron ignores SIGTERM", async () => {
+  it.skipIf(process.platform === "win32")("uses SIGKILL and awaits process close when Electron ignores SIGTERM", async () => {
     const electron = spawn(globalThis.process.execPath, ["-e", "process.on('SIGTERM', () => {}); process.send('ready'); setInterval(() => {}, 1000)"], { stdio: ["ignore", "ignore", "ignore", "ipc"] });
     children.push(electron);
     await once(electron, "message");
@@ -143,7 +143,7 @@ describe("Electron E2E teardown", () => {
 
 
 describe("owned Xvfb process exit wait", () => {
-  it("waits for a delayed SIGTERM exit instead of rejecting a process still shutting down", async () => {
+  it.skipIf(process.platform === "win32")("waits for a delayed SIGTERM exit instead of rejecting a process still shutting down", async () => {
     const owned = spawn(globalThis.process.execPath, ["-e", "process.on('SIGTERM', () => setTimeout(() => process.exit(0), 1500)); process.send('ready'); setInterval(() => {}, 1000)"], { stdio: ["ignore", "ignore", "ignore", "ipc"] });
     children.push(owned);
     await once(owned, "message");
