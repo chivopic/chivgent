@@ -1,7 +1,8 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { transcriptHash } from "../src/transcript-hash.js";
 import type { AgentEvent } from "../src/events.js";
 import { AgentSession } from "../src/session.js";
 import { ContextManager } from "../src/context/context-manager.js";
@@ -595,5 +596,249 @@ describe("FileSessionStore", () => {
     const id = createSessionId(new Date("2026-08-25T17:38:00.000Z"));
 
     expect(id).toMatch(/^2026-08-25T17-38-00-000Z-[a-z0-9]+$/);
+  });
+
+  it("parses multi-turn transcripts without hashing superseded or uncompacted snapshots", () => {
+    const header = {
+      type: "session" as const,
+      version: 1,
+      id: "multi-turn-fast",
+      timestamp: "2026-10-01T00:00:00.000Z",
+      cwd: "/workspace",
+    };
+    const lines: string[] = [JSON.stringify(header)];
+    const messages: Array<{ role: "user"; content: string } | { role: "assistant"; content: string; toolCalls: [] }> = [];
+
+    for (let turn = 1; turn <= 12; turn += 1) {
+      const prompt = `Prompt ${turn}`;
+      const reply = { role: "assistant" as const, content: `Reply ${turn}`, toolCalls: [] as [] };
+      messages.push({ role: "user", content: prompt }, reply);
+      lines.push(
+        JSON.stringify({ type: "agent_start", prompt, maxTurns: 4 }),
+        JSON.stringify({ type: "message_end", turn: 1, message: reply }),
+        JSON.stringify({ type: "turn_end", turn: 1, message: reply, toolResults: [] }),
+        JSON.stringify({
+          type: "agent_end",
+          status: "completed",
+          turnCount: 1,
+          messages: structuredClone(messages),
+          promptCount: turn,
+          sessionUsage: {
+            usage: { inputTokens: turn * 10, outputTokens: turn * 2, totalTokens: turn * 12 },
+            complete: true,
+          },
+        }),
+      );
+    }
+    const uncompactedRaw = `${lines.join("\n")}\n`;
+
+    const parseSpy = vi.spyOn(JSON, "parse");
+    const stringifySpy = vi.spyOn(JSON, "stringify");
+    let uncompacted;
+    try {
+      uncompacted = parseTranscript(uncompactedRaw);
+      expect(stringifySpy).toHaveBeenCalledTimes(0);
+      expect(parseSpy.mock.calls.length).toBeLessThanOrEqual(14);
+    } finally {
+      parseSpy.mockRestore();
+      stringifySpy.mockRestore();
+    }
+
+    expect(uncompacted?.promptCount).toBe(12);
+    expect(uncompacted?.prompts).toHaveLength(12);
+    expect(uncompacted?.messages).toEqual(messages);
+    expect(uncompacted?.usage).toEqual({
+      usage: { inputTokens: 120, outputTokens: 24, totalTokens: 144 },
+      complete: true,
+    });
+
+    const validCheckpoint = {
+      splitIndex: 4,
+      state: {
+        summary: "Compacted history",
+        readFiles: ["src/a.ts"],
+        modifiedFiles: [],
+        decisions: ["Keep public types"],
+        pendingTasks: [],
+      },
+    };
+    const finalHash = transcriptHash(messages);
+    const compactedRaw = [
+      ...lines.slice(0, -1),
+      JSON.stringify({
+        type: "agent_end",
+        status: "completed",
+        turnCount: 1,
+        messages,
+        promptCount: 12,
+        sessionUsage: {
+          usage: { inputTokens: 120, outputTokens: 24, totalTokens: 144 },
+          complete: true,
+        },
+        compaction: { ...validCheckpoint, splitIndex: 2 },
+        compactionTranscriptHash: finalHash,
+      }),
+      JSON.stringify({
+        type: "session_compaction",
+        compaction: validCheckpoint,
+        transcriptHash: "stale-hash-must-not-clear-prior-checkpoint",
+      }),
+      JSON.stringify({
+        type: "session_compaction",
+        compaction: validCheckpoint,
+        transcriptHash: finalHash,
+      }),
+    ].join("\n");
+
+    const compactedStringifySpy = vi.spyOn(JSON, "stringify");
+    let compacted;
+    try {
+      compacted = parseTranscript(compactedRaw);
+      expect(compactedStringifySpy).toHaveBeenCalledTimes(1);
+    } finally {
+      compactedStringifySpy.mockRestore();
+    }
+    expect(compacted?.compaction).toEqual(validCheckpoint);
+  });
+
+  it("preserves truncated tail fallback, mixed legacy usage, and reordered record keys", () => {
+    const parsed = parseTranscript(
+      [
+        '{"cwd":"/workspace","id":"reordered","timestamp":"2026-10-01T00:00:00.000Z","version":1,"type":"session"}',
+        JSON.stringify({
+          type: "agent_end",
+          status: "completed",
+          turnCount: 1,
+          messages: [{ role: "user", content: "first" }],
+          promptCount: 2,
+          sessionUsage: { usage: { inputTokens: 15, outputTokens: 5, totalTokens: 20 }, complete: true },
+        }),
+        JSON.stringify({
+          type: "session_usage",
+          usage: { usage: { inputTokens: 22, outputTokens: 8, totalTokens: 30 }, complete: true },
+        }),
+        '{"messages":[{"role":"user","content":"first"},{"role":"user","content":"second"}],"usage":{"usage":{"inputTokens":4,"outputTokens":1,"totalTokens":5},"complete":false},"status":"completed","turnCount":1,"type":"agent_end"}',
+        '{"type":"agent_end","status":"completed","messages":[{"role":"user","content":"truncat',
+      ].join("\n"),
+    );
+
+    expect(parsed?.header.id).toBe("reordered");
+    expect(parsed?.messages).toEqual([
+      { role: "user", content: "first" },
+      { role: "user", content: "second" },
+    ]);
+    expect(parsed?.promptCount).toBe(2);
+    expect(parsed?.usage).toEqual({
+      usage: { inputTokens: 26, outputTokens: 9, totalTokens: 35 },
+      complete: false,
+    });
+  });
+
+  it("lists newest matching sessions without reading older archive files or parsing transcripts", async () => {
+    const home = await temporaryHome();
+    const sessionsDir = path.join(home, "sessions");
+    await mkdir(sessionsDir, { recursive: true });
+    const store = new FileSessionStore(home);
+    const nonRoot = process.getuid?.() !== 0;
+
+    const writeTimed = async (name: string, seconds: number, lines: readonly string[]) => {
+      const file = path.join(sessionsDir, `${name}.jsonl`);
+      await writeFile(file, `${lines.join("\n")}\n`, "utf8");
+      const stamp = new Date(Date.UTC(2026, 9, 1, 0, 0, seconds));
+      await utimes(file, stamp, stamp);
+      return file;
+    };
+
+    const olderLocked = path.join(sessionsDir, "older-locked.jsonl");
+    if (nonRoot) {
+      await writeTimed("older-locked", 1, [
+        JSON.stringify({ type: "session", version: 1, id: "older-locked", timestamp: "now", cwd: "/workspace" }),
+      ]);
+      await chmod(olderLocked, 0o000);
+    }
+
+    try {
+      for (let index = 1; index <= 8; index += 1) {
+        const id = `archived-${index}`;
+        await writeTimed(id, index + 1, [
+          JSON.stringify({ type: "session", version: 1, id, timestamp: "2026-10-01T00:00:00.000Z", cwd: "/workspace" }),
+          JSON.stringify({ type: "agent_start", prompt: `Old prompt ${index}`, maxTurns: 4 }),
+          JSON.stringify({ type: "turn_end", turn: 1, message: { role: "assistant", content: "x".repeat(8_192), toolCalls: [] }, toolResults: [] }),
+          JSON.stringify({
+            type: "agent_end",
+            status: "completed",
+            turnCount: 1,
+            messages: [{ role: "user", content: `Old prompt ${index}` }],
+            promptCount: 1,
+          }),
+        ]);
+      }
+
+      const crossChunkPrompt = `排查会话列表性能瓶颈 🚀 ${"中文与多字节边界验证".repeat(4_500)}`;
+      await writeTimed("target-latest", 20, [
+        JSON.stringify({ type: "session", version: 1, id: "target-latest", timestamp: "2026-10-01T00:00:20.000Z", cwd: "/workspace" }),
+        JSON.stringify({ type: "session_rename", title: "Fast Listing" }),
+        JSON.stringify({ type: "session_plan_mode", enabled: true }),
+        JSON.stringify({ type: "agent_start", prompt: "Before clear", maxTurns: 4 }),
+        JSON.stringify({ type: "session_clear" }),
+        JSON.stringify({ type: "agent_start", prompt: crossChunkPrompt, maxTurns: 4 }),
+        JSON.stringify({ type: "tool_execution_end", turn: 1, toolCallId: "c1", toolName: "read_file", result: { toolCallId: "c1", toolName: "read_file", content: "y".repeat(90_000), isError: false }, isError: false }),
+        JSON.stringify({
+          type: "agent_end",
+          status: "completed",
+          turnCount: 1,
+          messages: [{ role: "user", content: crossChunkPrompt }],
+          promptCount: 1,
+        }),
+      ]);
+
+      for (let index = 1; index <= 3; index += 1) {
+        const id = `other-workspace-${index}`;
+        await writeTimed(id, 30 + index, [
+          JSON.stringify({ type: "session", version: 1, id, timestamp: "2026-10-01T00:00:30.000Z", cwd: "/other-workspace" }),
+          JSON.stringify({ type: "agent_start", prompt: `Other ${index}`, maxTurns: 4 }),
+          JSON.stringify({ type: "agent_end", status: "completed", turnCount: 1, messages: [{ role: "user", content: "z".repeat(90_000) }] }),
+        ]);
+      }
+
+      const parseSpy = vi.spyOn(JSON, "parse");
+      let listed;
+      try {
+        listed = await store.list({ cwd: "/workspace", limit: 1 });
+        expect(parseSpy.mock.calls.length).toBeLessThanOrEqual(10);
+      } finally {
+        parseSpy.mockRestore();
+      }
+
+      expect(listed).toEqual([
+        {
+          id: "target-latest",
+          cwd: "/workspace",
+          timestamp: "2026-10-01T00:00:20.000Z",
+          updatedAt: "2026-10-01T00:00:20.000Z",
+          promptCount: 1,
+          title: "Fast Listing",
+          planMode: true,
+          lastPrompt: crossChunkPrompt,
+        },
+      ]);
+
+      if (nonRoot) {
+        const newerLocked = await writeTimed("newer-locked", 40, [
+          JSON.stringify({ type: "session", version: 1, id: "newer-locked", timestamp: "now", cwd: "/workspace" }),
+        ]);
+        await chmod(newerLocked, 0o000);
+        try {
+          await expect(store.list({ cwd: "/workspace", limit: 1 })).rejects.toThrow();
+        } finally {
+          await chmod(newerLocked, 0o600);
+        }
+      }
+    } finally {
+      if (nonRoot) {
+        await chmod(olderLocked, 0o600).catch(() => undefined);
+      }
+      await rm(home, { recursive: true, force: true });
+    }
   });
 });
