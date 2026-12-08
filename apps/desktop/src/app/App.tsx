@@ -1,7 +1,10 @@
-import { useEffect, useLayoutEffect, useReducer, useRef, useState, type JSX } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState, type JSX } from "react";
 import { nextRequestId, shouldSubmitOnEnter } from "./input.js";
+import { MarkdownContent } from "./markdown.js";
 import { initialDeskState, phaseLabel, reduceDesk, type TimelineItem } from "./reduce.js";
 import { isNearBottom } from "./scroll.js";
+import { createStreamBatcher, type StreamBatcher } from "./stream-batcher.js";
+import { applyTheme, readInitialTheme, type ThemeMode } from "./theme.js";
 import { MAX_API_KEY_LENGTH, MAX_MODEL_LENGTH, MAX_PROMPT_LENGTH, type ApprovalMessage, type HostStatus, type HostToMain, type IpcResult } from "../protocol/messages.js";
 import leafMark from "./assets/chivgent-leaf-mark.png";
 
@@ -25,12 +28,29 @@ declare global {
   }
 }
 
+const PROVIDER_LABELS: Readonly<Record<string, string>> = {
+  openai: "OpenAI",
+  deepseek: "DeepSeek",
+  "openai-compatible": "OpenAI Compatible",
+  openrouter: "OpenRouter",
+  groq: "Groq",
+  xai: "xAI",
+  moonshot: "Moonshot",
+};
+
+const PERMISSION_LABELS: Readonly<Record<"read-only" | "ask-first" | "workspace", string>> = {
+  "read-only": "只读",
+  "ask-first": "逐项审批",
+  workspace: "工作区写入",
+};
+
 export function App(): JSX.Element {
   const [state, dispatch] = useReducer(reduceDesk, initialDeskState);
   const [draft, setDraft] = useState("");
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
   const [stuck, setStuck] = useState(true);
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
   const [projectPath, setProjectPath] = useState("");
   const [projectError, setProjectError] = useState("");
   const [runtimeConfig, setRuntimeConfig] = useState<{ provider: string; model: string; endpoint?: string } | null>(null);
@@ -69,7 +89,17 @@ export function App(): JSX.Element {
   const eventCursorRef = useRef({ hostInstanceId: "", sessionId: "", sequence: 0, refreshing: false });
   const providerDefaultAppliedRef = useRef(false);
   const compatibleBaseURLRef = useRef("");
+  const stuckRef = useRef(true);
+  const scrollRafRef = useRef<number | null>(null);
+  const autoScrollRafRef = useRef<number | null>(null);
+  const lastComposerHeightRef = useRef<number>(0);
+  const batcherRef = useRef<StreamBatcher | null>(null);
   runIdRef.current = state.runId;
+  stuckRef.current = stuck;
+
+  useEffect(() => {
+    applyTheme(theme);
+  }, [theme]);
 
   useEffect(() => {
     const api = window.chivgent;
@@ -80,8 +110,19 @@ export function App(): JSX.Element {
       });
       return;
     }
+    const batcher = createStreamBatcher((events) => {
+      if (events.length === 1) {
+        const only = events[0]!;
+        dispatch({ type: "agent", ...only });
+      } else {
+        dispatch({ type: "agent-batch", events });
+      }
+    });
+    batcherRef.current = batcher;
+
     const stopEvents = api.onEvent((message) => {
       if (message.type === "initialized") {
+        batcher.clear();
         const firstInitialization = !providerDefaultAppliedRef.current;
         if (firstInitialization) {
           setProvider(message.defaultProvider);
@@ -121,6 +162,7 @@ export function App(): JSX.Element {
           dispatch({ type: "started", runId: message.runId });
         }
       } else if (message.type === "approval") {
+        batcher.flush();
         setPendingApprovals((current) => current.some((item) => item.approvalId === message.approvalId) ? current : [...current, message]);
       } else if (message.type === "event") {
         if (message.event.type === "agent_end") setPendingApprovals((current) => current.filter((approval) => approval.runId !== message.runId));
@@ -145,8 +187,7 @@ export function App(): JSX.Element {
           return;
         }
         eventCursorRef.current = { ...cursor, sequence: message.sequence };
-        dispatch({
-          type: "agent",
+        batcher.enqueue({
           hostInstanceId: message.hostInstanceId,
           sessionId: message.sessionId,
           runId: message.runId,
@@ -154,6 +195,7 @@ export function App(): JSX.Element {
           event: message.event,
         });
       } else if (message.type === "error" && message.runId !== undefined) {
+        batcher.flush();
         setPendingApprovals((current) => current.filter((approval) => approval.runId !== message.runId));
         // Correlate terminal errors with their run; picker errors have no runId.
         dispatch({ type: "run-error", runId: message.runId, message: message.message,
@@ -161,6 +203,7 @@ export function App(): JSX.Element {
       }
     });
     const stopStatus = api.onHostStatus((status) => {
+      batcher.flush();
       dispatch({ type: "host", status });
     });
     void api.initialize().then((result) => {
@@ -169,8 +212,12 @@ export function App(): JSX.Element {
       }
     });
     return () => {
+      batcher.dispose();
+      batcherRef.current = null;
       stopEvents();
       stopStatus();
+      if (scrollRafRef.current !== null && typeof cancelAnimationFrame === "function") cancelAnimationFrame(scrollRafRef.current);
+      if (autoScrollRafRef.current !== null && typeof cancelAnimationFrame === "function") cancelAnimationFrame(autoScrollRafRef.current);
     };
   }, []);
 
@@ -180,17 +227,60 @@ export function App(): JSX.Element {
   }, [detailPanel]);
 
   useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent): void => {
+      const mod = event.metaKey || event.ctrlKey;
+      if (!mod) return;
+      const key = event.key.toLowerCase();
+      if (key === "b" && !event.shiftKey && !event.altKey) {
+        event.preventDefault();
+        setSidebarOpen((open) => !open);
+      } else if (key === "," && !event.shiftKey && !event.altKey) {
+        event.preventDefault();
+        setDetailPanel((current) => current === "settings" ? null : "settings");
+      } else if (key === "g" && event.shiftKey && !event.altKey) {
+        if (projectPath.length > 0) {
+          event.preventDefault();
+          setReviewOpen((open) => {
+            if (!open) void refreshWorkspaceReview();
+            return !open;
+          });
+        }
+      }
+    };
+    window.addEventListener?.("keydown", onKeyDown);
+    return () => window.removeEventListener?.("keydown", onKeyDown);
+  }, [projectPath]);
+
+  useEffect(() => {
     const node = composerRef.current;
     if (node === null) {
       return;
     }
+    if (draft.length === 0) {
+      if (lastComposerHeightRef.current !== 0) {
+        node.style.height = "";
+        lastComposerHeightRef.current = 0;
+      }
+      return;
+    }
     node.style.height = "auto";
-    node.style.height = `${Math.min(node.scrollHeight, 180)}px`;
+    const nextHeight = Math.min(node.scrollHeight, 180);
+    node.style.height = `${nextHeight}px`;
+    lastComposerHeightRef.current = nextHeight;
   }, [draft]);
 
   useLayoutEffect(() => {
     const node = timelineRef.current;
-    if (node !== null && stuck) {
+    if (node === null || !stuck) return;
+    if (typeof requestAnimationFrame === "function") {
+      if (autoScrollRafRef.current !== null) cancelAnimationFrame(autoScrollRafRef.current);
+      autoScrollRafRef.current = requestAnimationFrame(() => {
+        autoScrollRafRef.current = null;
+        if (timelineRef.current !== null && stuckRef.current) {
+          timelineRef.current.scrollTop = timelineRef.current.scrollHeight;
+        }
+      });
+    } else {
       node.scrollTop = node.scrollHeight;
     }
   }, [state.items, stuck]);
@@ -217,6 +307,38 @@ export function App(): JSX.Element {
     };
   }, []);
 
+  const handleTimelineScroll = useCallback((): void => {
+    if (typeof requestAnimationFrame !== "function") {
+      const node = timelineRef.current;
+      if (node !== null) {
+        const nextStuck = isNearBottom(node);
+        if (nextStuck !== stuckRef.current) setStuck(nextStuck);
+      }
+      return;
+    }
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const node = timelineRef.current;
+      if (node !== null) {
+        const nextStuck = isNearBottom(node);
+        if (nextStuck !== stuckRef.current) setStuck(nextStuck);
+      }
+    });
+  }, []);
+
+  const toggleExpanded = useCallback((id: string): void => {
+    setExpanded((current) => {
+      const next = new Set(current);
+      if (next.has(id)) {
+        next.delete(id);
+      } else {
+        next.add(id);
+      }
+      return next;
+    });
+  }, []);
+
   async function submit(): Promise<void> {
     const text = draft;
     const draftRevision = draftRevisionRef.current;
@@ -232,6 +354,7 @@ export function App(): JSX.Element {
     pendingStartRef.current = requestId;
     acceptedStartRef.current = null;
     startDraftRevisionRef.current = draftRevision;
+    setStuck(true);
     dispatch({ type: "submit", text });
     let result: IpcResult<HostToMain>;
     try {
@@ -280,6 +403,7 @@ export function App(): JSX.Element {
       return;
     }
     if (result.value.type === "project-selected") {
+      batcherRef.current?.clear();
       reviewGenerationRef.current += 1;
       setWorkspaceReview(null);
       setReviewError("");
@@ -411,6 +535,21 @@ export function App(): JSX.Element {
   const showSetup = !demoMode && readyProviders !== undefined && (
     provider === "deepseek" ? !readyProviders.includes(provider) : readyProviders.length === 0 && model.trim().length === 0
   );
+
+  // Show a smooth thinking indicator while a run is active and waiting for the next response/tool.
+  const showThinking = useMemo(() => {
+    if (!running || pendingApprovals.length > 0) return false;
+    const last = state.items[state.items.length - 1];
+    if (last === undefined) return false;
+    if (last.kind === "assistant" && last.streaming) return false;
+    if (last.kind === "tool" && last.status === "running") return false;
+    return true;
+  }, [running, pendingApprovals.length, state.items]);
+
+  const activeProviderDisplay = PROVIDER_LABELS[provider] ?? provider;
+  const activeModelDisplay = model.trim() || "默认模型";
+  const permissionDisplay = PERMISSION_LABELS[permissionMode];
+
   const setupForm = showSetup ? (
     <form className="model-setup settings-form" data-testid="provider-setup" aria-labelledby="model-setup-title" onSubmit={(event) => {
       event.preventDefault();
@@ -435,6 +574,7 @@ export function App(): JSX.Element {
       {providerConfigNotice && <p className="model-setup-error" role="alert">{providerConfigNotice}</p>}
       {setupError && <p className="model-setup-error" data-testid="provider-setup-error" role="alert">{setupError}</p>}
       <div className="model-setup-actions">
+        <button type="button" className="secondary-action" onClick={() => setDetailPanel("settings")}>配置其他供应商…</button>
         <button className="connect-action" type="submit" disabled={state.host.phase !== "ready" || running || connecting || setupApiKey.trim().length === 0}>
           {connecting ? "正在验证…" : "连接并保存"}
         </button>
@@ -450,7 +590,7 @@ export function App(): JSX.Element {
           <div>
             <div className="wordmark">chivgent</div>
           </div>
-          <button className="sidebar-toggle" type="button" aria-label="折叠侧栏" title="折叠侧栏" onClick={() => setSidebarOpen(false)}>‹</button>
+          <button className="sidebar-toggle" type="button" aria-label="折叠侧栏" title="折叠侧栏 (Ctrl+B)" onClick={() => setSidebarOpen(false)}>‹</button>
         </div>
         <button className="new-task" type="button" onClick={() => void chooseProject()} disabled={running}><span>＋</span> {projectPath ? "切换项目目录" : "选择项目目录"}</button>
         {projectPath && <div className="project-path" title={projectPath}>{projectName(projectPath)}</div>}
@@ -461,9 +601,21 @@ export function App(): JSX.Element {
             <span className="task-copy"><span className="task-title">当前会话</span><span className="task-phase" data-testid="run-status">{label}</span></span>
           </div>
         </section>
+        <div className="sidebar-foot">
+          <button
+            type="button"
+            className="theme-toggle"
+            aria-label={theme === "dark" ? "切换到浅色主题" : "切换到深色主题"}
+            title={theme === "dark" ? "切换到浅色主题" : "切换到深色主题"}
+            onClick={() => setTheme((current) => current === "dark" ? "light" : "dark")}
+          >
+            <span className="theme-icon" aria-hidden="true">{theme === "dark" ? "☀" : "☾"}</span>
+            <span>{theme === "dark" ? "浅色外观" : "深色外观"}</span>
+          </button>
+        </div>
       </aside>
       <main className="stage">
-        {!sidebarOpen && <button className="reopen-sidebar" type="button" aria-label="展开侧栏" title="展开侧栏" onClick={() => setSidebarOpen(true)}>☰</button>}
+        {!sidebarOpen && <button className="reopen-sidebar" type="button" aria-label="展开侧栏" title="展开侧栏 (Ctrl+B)" onClick={() => setSidebarOpen(true)}>☰</button>}
         <header className="stage-head">
           <div>
             <h1>当前会话</h1>
@@ -472,7 +624,7 @@ export function App(): JSX.Element {
             </button> : <p>先选择项目目录</p>}
           </div>
           <div className="head-actions">
-            <button className="quiet-action" type="button" disabled={!projectPath} onClick={() => { setReviewOpen((open) => !open); if (!reviewOpen) void refreshWorkspaceReview(); }}>工作区改动</button>
+            <button className={`quiet-action ${reviewOpen ? "active" : ""}`} type="button" disabled={!projectPath} onClick={() => { setReviewOpen((open) => !open); if (!reviewOpen) void refreshWorkspaceReview(); }}>工作区改动</button>
             <button className="quiet-action" type="button" onClick={() => setDetailPanel("settings")}>设置</button>
             <button className="status-action" type="button" data-testid="status-action" aria-label={`连接状态详情：${hostLabel(state.host)}`} title="连接状态详情" onClick={() => setDetailPanel("status")}>
               <span className={`dot ${state.host.phase === "ready" ? "ready" : state.host.phase === "starting" ? "run" : "bad"}`} />
@@ -485,22 +637,30 @@ export function App(): JSX.Element {
           <div className="banner" role="status" data-testid="notice">{state.notice}</div>
         )}
         {(state.host.phase === "exited" || state.host.phase === "failed") && (
-          <div className="banner" role="alert" data-testid="host-recovery">
-            Agent host 已中断。恢复会重新启动 host 并读取已保存会话，不会重新提交运行。
+          <div className="banner banner-recovery" role="alert" data-testid="host-recovery">
+            <span>Agent host 已中断。恢复会重新启动 host 并读取已保存会话，不会重新提交运行。</span>
             <button type="button" className="secondary-action" aria-label="重新连接并恢复会话" onClick={() => void recoverHost()}>重新连接并恢复</button>
           </div>
         )}
         {projectError && <div className="banner" role="alert">{projectError}</div>}
         {pendingApprovals.map((approval) => <section className="banner approval-card" key={approval.approvalId} data-testid="approval-card" aria-label="等待审批">
           <strong>请求文件修改</strong><p>{approval.action}</p><p>{approval.context}</p>
-          <button type="button" className="secondary-action" onClick={() => void respondApproval(approval, false)}>拒绝</button>
-          <button type="button" className="secondary-action" onClick={() => void respondApproval(approval, true)}>本次允许</button>
+          <div className="approval-actions">
+            <button type="button" className="secondary-action" onClick={() => void respondApproval(approval, false)}>拒绝</button>
+            <button type="button" className="connect-action" onClick={() => void respondApproval(approval, true)}>本次允许</button>
+          </div>
         </section>)}
         {reviewOpen && <section className="workspace-review" aria-label="工作区改动">
-          <header><strong>工作区改动</strong><button type="button" onClick={() => void refreshWorkspaceReview()} disabled={reviewLoading}>{reviewLoading ? "读取中…" : "刷新"}</button><button type="button" aria-label="关闭工作区改动" onClick={() => setReviewOpen(false)}>×</button></header>
+          <header>
+            <strong>工作区改动</strong>
+            <button type="button" className={reviewLoading ? "is-loading" : ""} onClick={() => void refreshWorkspaceReview()} disabled={reviewLoading}>
+              <span className="refresh-glyph" aria-hidden="true">↻</span> {reviewLoading ? "读取中…" : "刷新"}
+            </button>
+            <button type="button" aria-label="关闭工作区改动" onClick={() => setReviewOpen(false)}>×</button>
+          </header>
           {reviewError && <p role="alert">{reviewError}</p>}
           {workspaceReview?.review.kind === "not-git" && <p>此目录不是 Git 项目。</p>}
-            {workspaceReview?.review.kind === "git" && <>
+          {workspaceReview?.review.kind === "git" && <>
             <ReviewDiff title="未暂存" value={workspaceReview.review.unstaged} />
             <ReviewDiff title="已暂存" value={workspaceReview.review.staged} />
             <section><h3>未跟踪文件</h3>{workspaceReview.review.untracked.length === 0 ? <p>没有未跟踪文件。</p> : workspaceReview.review.untracked.map((file) => <details key={file.path}><summary>{file.path} · {file.kind === "text" ? "文本" : file.kind === "binary" ? "二进制文件" : file.kind === "too-large" ? "文件过大，无法预览" : file.kind === "unsafe" ? "路径不安全" : "无法读取"}</summary>{file.kind === "text" && <><pre>{file.content}</pre><button type="button" onClick={() => { void window.chivgent?.openWorkspaceFile({ projectPath: workspaceReview.projectPath, relativePath: file.path }).then((result) => { if (!result?.ok) setReviewError(result?.message ?? "无法在文件管理器中显示文件。"); }); }}>在文件管理器中显示</button></>}</details>)}</section>
@@ -547,34 +707,22 @@ export function App(): JSX.Element {
           className="timeline"
           ref={timelineRef}
           data-testid="timeline"
-          onScroll={() => {
-            const node = timelineRef.current;
-            if (node !== null) {
-              setStuck(isNearBottom(node));
-            }
-          }}
+          onScroll={handleTimelineScroll}
         >
           {state.items.length === 0 ? (
-            setupForm ?? <Empty />
+            setupForm ?? <Empty hasProject={projectPath.length > 0} onChooseProject={() => void chooseProject()} disabled={running} />
           ) : (
-            state.items.map((item) => (
-              <ItemView
-                key={item.id}
-                item={item}
-                open={expanded.has(item.id)}
-                onToggle={() => {
-                  setExpanded((current) => {
-                    const next = new Set(current);
-                    if (next.has(item.id)) {
-                      next.delete(item.id);
-                    } else {
-                      next.add(item.id);
-                    }
-                    return next;
-                  });
-                }}
-              />
-            ))
+            <>
+              {state.items.map((item) => (
+                <ItemView
+                  key={item.id}
+                  item={item}
+                  open={expanded.has(item.id)}
+                  onToggle={toggleExpanded}
+                />
+              ))}
+              {showThinking && <ThinkingRow />}
+            </>
           )}
         </div>
         {!stuck && state.items.length > 0 && (
@@ -585,12 +733,16 @@ export function App(): JSX.Element {
             onClick={() => {
               const node = timelineRef.current;
               if (node !== null) {
-                node.scrollTop = node.scrollHeight;
+                if (typeof node.scrollTo === "function") {
+                  node.scrollTo({ top: node.scrollHeight, behavior: "smooth" });
+                } else {
+                  node.scrollTop = node.scrollHeight;
+                }
               }
               setStuck(true);
             }}
           >
-            回到最新
+            ↓ 回到最新
           </button>
         )}
         <form
@@ -646,6 +798,23 @@ export function App(): JSX.Element {
             </div>
           )}
           <div className="composer-bar">
+            <div className="composer-meta">
+              <button
+                type="button"
+                className="meta-chip"
+                aria-label="当前模型与权限"
+                title="点击修改模型与权限 (Ctrl+,)"
+                onClick={() => setDetailPanel("settings")}
+              >
+                <span className="meta-provider">{activeProviderDisplay}</span>
+                <span className="meta-sep" aria-hidden="true">·</span>
+                <span className="meta-model">{activeModelDisplay}</span>
+              </button>
+              <span className={`meta-perm perm-${permissionMode}`} title="当前运行权限模式">{permissionDisplay}</span>
+              {draft.length > 24_000 && draft.length <= MAX_PROMPT_LENGTH && (
+                <span className="meta-count">{draft.length.toLocaleString()} / {MAX_PROMPT_LENGTH.toLocaleString()}</span>
+              )}
+            </div>
             {running ? (
               <button type="button" className="send stop" data-testid="stop" aria-label="停止当前运行" onClick={() => void stop()}>
                 <span className="stop-icon" aria-hidden="true" />
@@ -672,16 +841,41 @@ function isDefinitiveStartRejection(code: string): boolean {
   return ["bad_request", "busy", "history_write_failed", "project_required", "request_conflict", "request_log_full"].includes(code);
 }
 
-function ReviewDiff({ title, value }: { title: string; value: string }): JSX.Element {
-  return <section><h3>{title}</h3>{value ? <pre>{value}</pre> : <p>没有{title}改动。</p>}</section>;
-}
+const ReviewDiff = memo(function ReviewDiffImpl({ title, value }: { title: string; value: string }): JSX.Element {
+  const lines = useMemo(() => (value.length === 0 ? [] : value.split("\n")), [value]);
+  return (
+    <section>
+      <h3>{title}</h3>
+      {lines.length > 0 ? (
+        <pre className="diff-pre">
+          {lines.map((line, index) => {
+            const cls = line.startsWith("+++") || line.startsWith("---") || line.startsWith("diff --git")
+              ? "diff-meta"
+              : line.startsWith("@@")
+                ? "diff-hunk"
+                : line.startsWith("+")
+                  ? "diff-add"
+                  : line.startsWith("-")
+                    ? "diff-del"
+                    : "diff-ctx";
+            return <span key={index} className={`diff-line ${cls}`}>{line}{"\n"}</span>;
+          })}
+        </pre>
+      ) : (
+        <p>没有{title}改动。</p>
+      )}
+    </section>
+  );
+});
 
-function ItemView(props: {
+const ItemView = memo(function ItemViewImpl(props: {
   item: TimelineItem;
   open: boolean;
-  onToggle: () => void;
+  onToggle: (id: string) => void;
 }): JSX.Element {
   const { item } = props;
+  const [copied, setCopied] = useState(false);
+
   if (item.kind === "user") {
     return (
       <div className="row user">
@@ -691,20 +885,41 @@ function ItemView(props: {
   }
   if (item.kind === "assistant") {
     return (
-      <div className="row agent">
+      <div className={`row agent ${item.streaming ? "is-streaming" : ""}`}>
         <Mark small />
-        <div className="answer" data-testid="assistant-message">
-          {item.text}
-          {item.streaming && <span className="caret" />}
+        <div className="answer-wrap">
+          <div className="answer" data-testid="assistant-message">
+            <MarkdownContent text={item.text} streaming={item.streaming} />
+          </div>
+          {!item.streaming && item.text.length > 0 && (
+            <div className="answer-actions">
+              <button
+                type="button"
+                className={`copy-answer ${copied ? "copied" : ""}`}
+                aria-label="复制回答"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(item.text).then(() => {
+                    setCopied(true);
+                    window.setTimeout(() => setCopied(false), 1600);
+                  }, () => {});
+                }}
+              >
+                {copied ? "✓ 已复制" : "复制"}
+              </button>
+            </div>
+          )}
         </div>
       </div>
     );
   }
   const status = item.status === "running" ? "进行中" : item.status === "unknown" ? "结果未知" : item.status === "error" ? "出错" : "完成";
   return (
-    <article className="tool" data-testid="tool-activity">
-      <button type="button" className="tool-head" onClick={props.onToggle} aria-expanded={props.open}>
-        <span className="tool-name">{item.name}</span>
+    <article className="tool" data-status={item.status} data-testid="tool-activity">
+      <button type="button" className="tool-head" onClick={() => props.onToggle(item.id)} aria-expanded={props.open}>
+        <span className="tool-left">
+          <span className={`tool-chevron ${props.open ? "open" : ""}`} aria-hidden="true">›</span>
+          <span className="tool-name">{item.name}</span>
+        </span>
         <span className={`tool-status ${item.status}`}>{status}</span>
       </button>
       {props.open && (
@@ -715,13 +930,27 @@ function ItemView(props: {
       )}
     </article>
   );
+});
+
+function ThinkingRow(): JSX.Element {
+  return (
+    <div className="row agent thinking-row" aria-live="polite" aria-label="正在思考">
+      <Mark small />
+      <div className="thinking-dots">
+        <span /><span /><span />
+      </div>
+    </div>
+  );
 }
 
-function Empty(): JSX.Element {
+function Empty(props: { hasProject: boolean; onChooseProject: () => void; disabled: boolean }): JSX.Element {
   return (
     <div className="empty">
       <Mark small />
       <h2>你想构建什么？</h2>
+      {!props.hasProject && (
+        <p className="empty-sub">选择一个本地项目目录开始对话与受控代码编辑。</p>
+      )}
     </div>
   );
 }

@@ -42,12 +42,21 @@ export interface DeskState {
   readonly sessionId: string | null;
 }
 
+export interface QueuedAgentEvent {
+  readonly hostInstanceId?: string;
+  readonly sessionId?: string;
+  readonly runId: string;
+  readonly sequence: number;
+  readonly event: AgentEventPayload;
+}
+
 export type DeskAction =
   | { readonly type: "host"; readonly status: HostStatus }
   | { readonly type: "submit"; readonly text: string }
   | { readonly type: "reject-submit"; readonly text: string; readonly message: string }
   | { readonly type: "started"; readonly runId: string }
   | { readonly type: "agent"; readonly hostInstanceId?: string; readonly sessionId?: string; readonly runId: string; readonly sequence: number; readonly event: AgentEventPayload }
+  | { readonly type: "agent-batch"; readonly events: readonly QueuedAgentEvent[] }
   | { readonly type: "run-error"; readonly runId: string; readonly message: string; readonly cancelled?: boolean }
   | { readonly type: "fail"; readonly message: string }
   | { readonly type: "cancelled" }
@@ -130,35 +139,350 @@ export function reduceDesk(state: DeskState, action: DeskAction): DeskState {
       }
     case "agent":
       return applyEvent(state, action.runId, action.sequence, action.event, action.hostInstanceId, action.sessionId);
+    case "agent-batch":
+      return applyEventBatch(state, action.events);
   }
 }
 
 function hydrateSnapshot(state: DeskState, snapshot: SessionSnapshot): DeskState {
-  let next: DeskState = { ...initialDeskState, host: state.host, hostInstanceId: snapshot.hostInstanceId, sessionId: snapshot.sessionId };
   const runs = snapshot.runs ?? (snapshot.run === undefined ? [] : [snapshot.run]);
-  for (const run of runs) {
-    const runEvents = snapshot.events.filter((item) => item.runId === run.runId);
-    next = reduceDesk(next, { type: "submit", text: run.prompt });
-    next = { ...next, runId: run.runId };
-    for (const item of runEvents) {
-      next = applyEvent(next, item.runId, next.lastSequence + 1, item.event, snapshot.hostInstanceId, snapshot.sessionId);
+  if (runs.length === 0) {
+    let notice: string | null = null;
+    if (snapshot.incomplete) {
+      const reason = snapshot.corruption === "uncertain" ? "保存结果未确认" : snapshot.corruption === "tail" ? "尾部损坏" : snapshot.corruption === "middle" ? "中间损坏" : "原因未知";
+      notice = `历史记录不完整（${reason}）。`;
     }
+    return {
+      ...initialDeskState,
+      host: state.host,
+      hostInstanceId: snapshot.hostInstanceId,
+      sessionId: snapshot.sessionId,
+      lastSequence: snapshot.sequence,
+      notice,
+    };
+  }
+
+  // Group events by runId in a single O(E) pass instead of O(R * E) filtering.
+  const eventsByRun = new Map<string, Array<SessionSnapshot["events"][number]>>();
+  for (let i = 0; i < snapshot.events.length; i += 1) {
+    const item = snapshot.events[i]!;
+    let bucket = eventsByRun.get(item.runId);
+    if (bucket === undefined) {
+      bucket = [];
+      eventsByRun.set(item.runId, bucket);
+    }
+    bucket.push(item);
+  }
+
+  // Single-pass mutable builder with O(1) index maps for assistants and tools.
+  const items: TimelineItem[] = [];
+  const assistantIndex = new Map<string, number>();
+  const assistantChunks = new Map<number, string[]>();
+  const toolIndex = new Map<string, number>();
+  let phase: RunPhase = "idle";
+  let runId: string | null = null;
+  let notice: string | null = null;
+
+  const flushAssistantText = (idx: number): AssistantItem => {
+    const current = items[idx] as AssistantItem;
+    const chunks = assistantChunks.get(idx);
+    if (chunks !== undefined && chunks.length > 0) {
+      const merged = current.text + chunks.join("");
+      chunks.length = 0;
+      const updated: AssistantItem = { ...current, text: merged };
+      items[idx] = updated;
+      return updated;
+    }
+    return current;
+  };
+
+  for (let r = 0; r < runs.length; r += 1) {
+    const run = runs[r]!;
+    items.push({ kind: "user", id: `user-${items.length}`, text: run.prompt });
+    phase = "running";
+    runId = run.runId;
+    notice = null;
+
+    const runEvents = eventsByRun.get(run.runId);
+    if (runEvents !== undefined) {
+      for (let e = 0; e < runEvents.length; e += 1) {
+        if (phase !== "running" || runId !== run.runId) break;
+        const event = runEvents[e]!.event;
+        switch (event.type) {
+          case "message_update": {
+            const turn = event.turn ?? 0;
+            const delta = event.delta ?? "";
+            const key = `${run.runId}:${turn}`;
+            const existingIdx = assistantIndex.get(key);
+            if (existingIdx === undefined) {
+              const idx = items.length;
+              assistantIndex.set(key, idx);
+              items.push({ kind: "assistant", id: `assistant-${run.runId}-${turn}`, runId: run.runId, turn, text: delta, streaming: true });
+            } else {
+              let chunks = assistantChunks.get(existingIdx);
+              if (chunks === undefined) {
+                chunks = [];
+                assistantChunks.set(existingIdx, chunks);
+              }
+              chunks.push(delta);
+              const current = items[existingIdx] as AssistantItem;
+              if (!current.streaming) {
+                items[existingIdx] = { ...current, streaming: true };
+              }
+            }
+            break;
+          }
+          case "message_end": {
+            const turn = event.turn ?? 0;
+            const text = event.message?.content ?? "";
+            const key = `${run.runId}:${turn}`;
+            const existingIdx = assistantIndex.get(key);
+            if (existingIdx === undefined) {
+              assistantIndex.set(key, items.length);
+              items.push({ kind: "assistant", id: `assistant-${run.runId}-${turn}`, runId: run.runId, turn, text, streaming: false });
+            } else {
+              assistantChunks.delete(existingIdx);
+              const current = items[existingIdx] as AssistantItem;
+              items[existingIdx] = { ...current, text, streaming: false };
+            }
+            break;
+          }
+          case "tool_execution_start": {
+            const toolCallId = event.toolCallId ?? "";
+            const key = `${run.runId}:${toolCallId}`;
+            const tool: ToolItem = {
+              kind: "tool",
+              id: `${run.runId}-${event.toolCallId ?? `tool-${items.length}`}`,
+              runId: run.runId,
+              toolCallId,
+              name: event.toolName ?? "tool",
+              argsText: formatArgs(event.arguments),
+              output: "",
+              status: "running",
+            };
+            const existingIdx = toolIndex.get(key);
+            if (existingIdx === undefined) {
+              toolIndex.set(key, items.length);
+              items.push(tool);
+            } else {
+              items[existingIdx] = tool;
+            }
+            break;
+          }
+          case "tool_execution_update": {
+            if (event.toolCallId !== undefined) {
+              const existingIdx = toolIndex.get(`${run.runId}:${event.toolCallId}`);
+              if (existingIdx !== undefined) {
+                const current = items[existingIdx] as ToolItem;
+                items[existingIdx] = { ...current, output: event.content ?? "" };
+              }
+            }
+            break;
+          }
+          case "tool_execution_end": {
+            if (event.toolCallId !== undefined) {
+              const existingIdx = toolIndex.get(`${run.runId}:${event.toolCallId}`);
+              if (existingIdx !== undefined) {
+                const current = items[existingIdx] as ToolItem;
+                items[existingIdx] = {
+                  ...current,
+                  output: event.content ?? "",
+                  status: event.isError === true ? "error" : "done",
+                };
+              }
+            }
+            break;
+          }
+          case "agent_end": {
+            phase = phaseFromAgent(event.status);
+            for (const idx of assistantChunks.keys()) flushAssistantText(idx);
+            settleInterruptedInPlace(items, run.runId);
+            if (event.status === "error") {
+              notice = event.error ?? "运行失败。";
+            }
+            break;
+          }
+        }
+      }
+    }
+
     if (run.status === "interrupted" || run.status === "unknown" || run.status === "started") {
-      next = {
-        ...next,
-        phase: "error",
-        items: settleInterrupted(next.items, run.runId),
-        runId: null,
-        notice: "运行中断，结果未知；请检查工作区。没有自动重放工具。",
-      };
+      phase = "error";
+      for (const idx of assistantChunks.keys()) flushAssistantText(idx);
+      settleInterruptedInPlace(items, run.runId);
+      runId = null;
+      notice = "运行中断，结果未知；请检查工作区。没有自动重放工具。";
     }
   }
-  next = { ...next, lastSequence: snapshot.sequence };
+
+  for (const idx of assistantChunks.keys()) flushAssistantText(idx);
+
   if (snapshot.incomplete) {
     const reason = snapshot.corruption === "uncertain" ? "保存结果未确认" : snapshot.corruption === "tail" ? "尾部损坏" : snapshot.corruption === "middle" ? "中间损坏" : "原因未知";
-    next = { ...next, notice: `${next.notice ? `${next.notice} ` : ""}历史记录不完整（${reason}）。` };
+    notice = `${notice ? `${notice} ` : ""}历史记录不完整（${reason}）。`;
   }
-  return next;
+
+  return {
+    host: state.host,
+    phase,
+    runId,
+    notice,
+    items,
+    lastSequence: snapshot.sequence,
+    sequenceGap: false,
+    hostInstanceId: snapshot.hostInstanceId,
+    sessionId: snapshot.sessionId,
+  };
+}
+
+function applyEventBatch(state: DeskState, events: readonly QueuedAgentEvent[]): DeskState {
+  if (events.length === 0) return state;
+  if (events.length === 1) {
+    const first = events[0]!;
+    return applyEvent(state, first.runId, first.sequence, first.event, first.hostInstanceId, first.sessionId);
+  }
+  let items: TimelineItem[] | null = null;
+  let phase = state.phase;
+  let lastSequence = state.lastSequence;
+  let sequenceGap = state.sequenceGap;
+  let notice = state.notice;
+  let changed = false;
+
+  const ensureMutableItems = (): TimelineItem[] => {
+    if (items === null) items = state.items.slice();
+    return items;
+  };
+
+  for (let i = 0; i < events.length; i += 1) {
+    const entry = events[i]!;
+    if (entry.sequence <= lastSequence) continue;
+    if (state.hostInstanceId !== null && entry.hostInstanceId !== undefined && state.hostInstanceId !== entry.hostInstanceId) continue;
+    if (state.sessionId !== null && entry.sessionId !== undefined && state.sessionId !== entry.sessionId) continue;
+    if (phase !== "running" || state.runId !== entry.runId) continue;
+
+    const gap = lastSequence !== 0 && entry.sequence !== lastSequence + 1;
+    lastSequence = Math.max(lastSequence, entry.sequence);
+    if (gap) {
+      sequenceGap = true;
+      notice = "事件序列不连续，时间线可能不完整。";
+    }
+    changed = true;
+
+    const event = entry.event;
+    switch (event.type) {
+      case "message_update": {
+        const turn = event.turn ?? 0;
+        let combinedDelta = event.delta ?? "";
+        // Coalesce consecutive message_update events for the same (runId, turn) in this batch.
+        while (i + 1 < events.length) {
+          const nextEntry = events[i + 1]!;
+          if (
+            nextEntry.event.type !== "message_update" ||
+            nextEntry.runId !== entry.runId ||
+            (nextEntry.event.turn ?? 0) !== turn ||
+            nextEntry.sequence <= lastSequence ||
+            (state.hostInstanceId !== null && nextEntry.hostInstanceId !== undefined && state.hostInstanceId !== nextEntry.hostInstanceId) ||
+            (state.sessionId !== null && nextEntry.sessionId !== undefined && state.sessionId !== nextEntry.sessionId)
+          ) {
+            break;
+          }
+          const nextGap = lastSequence !== 0 && nextEntry.sequence !== lastSequence + 1;
+          lastSequence = Math.max(lastSequence, nextEntry.sequence);
+          if (nextGap) {
+            sequenceGap = true;
+            notice = "事件序列不连续，时间线可能不完整。";
+          }
+          combinedDelta += nextEntry.event.delta ?? "";
+          i += 1;
+        }
+        const list = ensureMutableItems();
+        const index = findAssistant(list, entry.runId, turn);
+        if (index === -1) {
+          list.push({ kind: "assistant", id: `assistant-${entry.runId}-${turn}`, runId: entry.runId, turn, text: combinedDelta, streaming: true });
+        } else {
+          const current = list[index];
+          if (current !== undefined && current.kind === "assistant") {
+            list[index] = { ...current, text: current.text + combinedDelta, streaming: true };
+          }
+        }
+        break;
+      }
+      case "message_end": {
+        const turn = event.turn ?? 0;
+        const text = event.message?.content ?? "";
+        const list = ensureMutableItems();
+        const index = findAssistant(list, entry.runId, turn);
+        if (index === -1) {
+          list.push({ kind: "assistant", id: `assistant-${entry.runId}-${turn}`, runId: entry.runId, turn, text, streaming: false });
+        } else {
+          const current = list[index];
+          if (current !== undefined && current.kind === "assistant") {
+            list[index] = { ...current, text, streaming: false };
+          }
+        }
+        break;
+      }
+      case "tool_execution_start": {
+        const list = ensureMutableItems();
+        const toolCallId = event.toolCallId ?? "";
+        const tool: ToolItem = {
+          kind: "tool",
+          id: `${entry.runId}-${event.toolCallId ?? `tool-${list.length}`}`,
+          runId: entry.runId,
+          toolCallId,
+          name: event.toolName ?? "tool",
+          argsText: formatArgs(event.arguments),
+          output: "",
+          status: "running",
+        };
+        const index = findTool(list, entry.runId, toolCallId);
+        if (index === -1) list.push(tool);
+        else list[index] = tool;
+        break;
+      }
+      case "tool_execution_update": {
+        if (event.toolCallId !== undefined) {
+          const list = ensureMutableItems();
+          const index = findTool(list, entry.runId, event.toolCallId);
+          const current = index === -1 ? undefined : list[index];
+          if (current !== undefined && current.kind === "tool") {
+            list[index] = { ...current, output: event.content ?? "" };
+          }
+        }
+        break;
+      }
+      case "tool_execution_end": {
+        if (event.toolCallId !== undefined) {
+          const list = ensureMutableItems();
+          const index = findTool(list, entry.runId, event.toolCallId);
+          const current = index === -1 ? undefined : list[index];
+          if (current !== undefined && current.kind === "tool") {
+            list[index] = { ...current, output: event.content ?? "", status: event.isError === true ? "error" : "done" };
+          }
+        }
+        break;
+      }
+      case "agent_end": {
+        phase = phaseFromAgent(event.status);
+        const list = ensureMutableItems();
+        settleInterruptedInPlace(list, entry.runId);
+        if (event.status === "error") {
+          notice = event.error ?? "运行失败。";
+        }
+        break;
+      }
+    }
+  }
+
+  if (!changed) return state;
+  return {
+    ...state,
+    phase,
+    lastSequence,
+    sequenceGap,
+    notice,
+    items: items ?? state.items,
+  };
 }
 
 export function phaseLabel(phase: RunPhase, host: HostStatus): string {
@@ -264,20 +588,37 @@ function applyEvent(
 }
 
 function settleInterrupted(items: readonly TimelineItem[], runId?: string): readonly TimelineItem[] {
-  return items.map((item) => {
-    if (item.kind === "assistant" && item.streaming && (runId === undefined || item.runId === runId)) {
-      return { ...item, streaming: false };
+  let changed = false;
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i]!;
+    if (
+      (item.kind === "assistant" && item.streaming && (runId === undefined || item.runId === runId)) ||
+      (item.kind === "tool" && item.status === "running" && runId !== undefined && item.runId === runId)
+    ) {
+      changed = true;
+      break;
     }
-    if (item.kind === "tool" && item.status === "running" && runId !== undefined && item.runId === runId) {
+  }
+  if (!changed) return items;
+  const next = items.slice();
+  settleInterruptedInPlace(next, runId);
+  return next;
+}
+
+function settleInterruptedInPlace(items: TimelineItem[], runId?: string): void {
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i]!;
+    if (item.kind === "assistant" && item.streaming && (runId === undefined || item.runId === runId)) {
+      items[i] = { ...item, streaming: false };
+    } else if (item.kind === "tool" && item.status === "running" && runId !== undefined && item.runId === runId) {
       const unknown = "执行结果未知，需要检查工作区。";
-      return {
+      items[i] = {
         ...item,
         status: "unknown",
         output: item.output.length > 0 ? `${item.output}\n${unknown}` : unknown,
       };
     }
-    return item;
-  });
+  }
 }
 
 function containsUnknownTool(items: readonly TimelineItem[], runId: string): boolean {
@@ -325,9 +666,7 @@ function settleAssistant(state: DeskState, runId: string, turn: number, text: st
 }
 
 function upsertTool(state: DeskState, tool: ToolItem): DeskState {
-  const index = state.items.findIndex(
-    (item) => item.kind === "tool" && item.runId === tool.runId && item.toolCallId === tool.toolCallId,
-  );
+  const index = findTool(state.items, tool.runId, tool.toolCallId);
   if (index === -1) {
     return { ...state, items: [...state.items, tool] };
   }
@@ -345,9 +684,7 @@ function patchTool(
   if (toolCallId === undefined) {
     return state;
   }
-  const index = state.items.findIndex(
-    (item) => item.kind === "tool" && item.runId === runId && item.toolCallId === toolCallId,
-  );
+  const index = findTool(state.items, runId, toolCallId);
   const current = index === -1 ? undefined : state.items[index];
   if (current === undefined || current.kind !== "tool") {
     return state;
@@ -358,9 +695,23 @@ function patchTool(
 }
 
 function findAssistant(items: readonly TimelineItem[], runId: string, turn: number): number {
-  return items.findIndex(
-    (item) => item.kind === "assistant" && item.runId === runId && item.turn === turn,
-  );
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i]!;
+    if (item.kind === "assistant" && item.runId === runId && item.turn === turn) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function findTool(items: readonly TimelineItem[], runId: string, toolCallId: string): number {
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i]!;
+    if (item.kind === "tool" && item.runId === runId && item.toolCallId === toolCallId) {
+      return i;
+    }
+  }
+  return -1;
 }
 
 function phaseFromAgent(status: string | undefined): RunPhase {

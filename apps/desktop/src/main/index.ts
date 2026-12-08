@@ -1,4 +1,5 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, shell } from "electron";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { stat } from "node:fs/promises";
 import { normalizeRelativePath, rejectExplicitDirectorySymlink, resolveExistingPath } from "../../../../src/workspace/paths.js";
@@ -24,8 +25,19 @@ const bridge: HostBridge = createHostBridge(deepSeekCredentialCodec);
 const pendingApprovals = new Map<string, Extract<HostToMain, { type: "approval" }>>();
 const rendererLifecycle = new RendererLifecycle();
 
+function windowIconPath(): string | undefined {
+  if (process.platform === "darwin") return undefined;
+  const filename = process.platform === "win32" ? "icon.ico" : "icon.png";
+  const candidates = [
+    join(process.resourcesPath, filename),
+    join(app.getAppPath(), "resources", filename),
+  ];
+  return candidates.find((candidate) => existsSync(candidate));
+}
+
 function createWindow(): BrowserWindow {
   rendererLifecycle.markGone();
+  const icon = windowIconPath();
   const window = new BrowserWindow({
     width: 1180,
     height: 780,
@@ -34,7 +46,8 @@ function createWindow(): BrowserWindow {
     show: false,
     title: "chivgent",
     backgroundColor: "#faf9f5",
-    autoHideMenuBar: false,
+    autoHideMenuBar: process.platform !== "darwin",
+    ...(icon === undefined ? {} : { icon }),
     webPreferences: {
       preload: join(__dirname, "../preload/index.js"),
       sandbox: true,
@@ -189,8 +202,20 @@ function failure(code: string, message: string): IpcResult<never> {
 
 function installMenu(): void {
   app.setName("chivgent");
-  Menu.setApplicationMenu(
-    Menu.buildFromTemplate([
+  const editMenu: Electron.MenuItemConstructorOptions = {
+    label: "编辑",
+    submenu: [
+      { role: "undo" },
+      { role: "redo" },
+      { type: "separator" },
+      { role: "cut" },
+      { role: "copy" },
+      { role: "paste" },
+      { role: "selectAll" },
+    ],
+  };
+  const template: Electron.MenuItemConstructorOptions[] = process.platform === "darwin"
+    ? [
       {
         label: "chivgent",
         submenu: [
@@ -203,20 +228,16 @@ function installMenu(): void {
           { role: "quit", label: "退出 chivgent" },
         ],
       },
+      editMenu,
+    ]
+    : [
       {
-        label: "编辑",
-        submenu: [
-          { role: "undo" },
-          { role: "redo" },
-          { type: "separator" },
-          { role: "cut" },
-          { role: "copy" },
-          { role: "paste" },
-          { role: "selectAll" },
-        ],
+        label: "文件",
+        submenu: [{ role: "quit", label: "退出 chivgent" }],
       },
-    ]),
-  );
+      editMenu,
+    ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
 app.setAboutPanelOptions({
@@ -226,6 +247,9 @@ app.setAboutPanelOptions({
 });
 
 app.whenReady().then(() => {
+  if (process.platform === "win32") {
+    app.setAppUserModelId("com.chivopic.chivgent.desktop");
+  }
   if (!app.isPackaged && process.platform === "darwin") {
     app.dock?.setIcon(join(app.getAppPath(), "resources", "icon.png"));
   }
@@ -254,8 +278,9 @@ app.whenReady().then(() => {
   bridge.onStatus((status: HostStatus) => {
     sendToRenderer(IPC.hostStatus, status);
   });
-  mainWindow = createWindow();
+  // Boot the Agent host in parallel with BrowserWindow creation to cut cold startup latency.
   bridge.start();
+  mainWindow = createWindow();
   app.on("activate", () => {
     if (mainWindow === undefined || mainWindow.isDestroyed()) {
       mainWindow = createWindow();

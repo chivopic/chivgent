@@ -6,6 +6,11 @@ import type { Message } from "@chivgent/messages.ts";
 import type { AppliedCompaction } from "@chivgent/context/context-manager.ts";
 
 const FORMAT_VERSION = 1;
+const O_NOFOLLOW_FLAG = constants.O_NOFOLLOW ?? 0;
+const O_NONBLOCK_FLAG = constants.O_NONBLOCK ?? 0;
+const SECRET_VALUE_PATTERN = /(sk-[A-Za-z0-9_-]{12,}|Bearer\s+[A-Za-z0-9._~+/-]+=*|(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret)(["']?\s*[:=]\s*["']?)[^\s,"'}]{6,})/gi;
+const SECRET_KEY_PATTERN = /^(api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret)$/i;
+const SECRET_QUICK_HINT = /sk-|bearer|api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret/i;
 
 export function readLastProject(directory: string): string | undefined {
   let raw: string;
@@ -79,6 +84,11 @@ export class DesktopHistory {
   private corruption: "tail" | "middle" | "uncertain" | null;
   private closed = false;
   private entries: Entry[];
+  private cachedContext: HistoryContext | undefined;
+  private cachedActiveRun: HistoryRun | undefined;
+  private readonly cachedRunById = new Map<string, HistoryRun>();
+  private readonly cachedEvents: HistoryEvent[] = [];
+  private cachedSnapshot: LoadedHistory | undefined;
 
   private constructor(directory: string, projectPath: string, entries: Entry[], lockFd: number, corruption: "tail" | "middle" | "uncertain" | null) {
     this.directory = directory;
@@ -90,6 +100,9 @@ export class DesktopHistory {
     this.entries = entries;
     this.lockFd = lockFd;
     this.corruption = corruption;
+    for (const entry of entries) {
+      this.indexEntry(entry);
+    }
     if (this.corruption === null && !existsSync(this.logPath)) closeSync(openSync(this.logPath, "wx", 0o600));
   }
 
@@ -113,30 +126,37 @@ export class DesktopHistory {
     }
   }
 
+  private indexEntry(entry: Entry): void {
+    const value = entry.value;
+    if (value.type === "context") this.cachedContext = value;
+    else if (value.type === "event") this.cachedEvents.push(value);
+    else if (value.runId !== "") {
+      this.cachedActiveRun = value;
+      this.cachedRunById.set(value.runId, value);
+    }
+  }
+
   snapshot(): LoadedHistory {
-    let context: HistoryContext | undefined;
-    let activeRun: HistoryRun | undefined;
-    const runById = new Map<string, HistoryRun>();
-    const events: HistoryEvent[] = [];
-    for (const entry of this.entries) {
-      const value = entry.value;
-      if (value.type === "context") context = value;
-      else if (value.type === "event") events.push(value);
-      else if (value.runId !== "") { activeRun = value; runById.set(value.runId, value); }
+    if (this.cachedSnapshot !== undefined) return this.cachedSnapshot;
+    const activeRun = this.cachedActiveRun?.status === "started"
+      ? { ...this.cachedActiveRun, status: "interrupted" as const }
+      : this.cachedActiveRun;
+    const context = this.cachedContext;
+    const runs: HistoryRun[] = [];
+    for (const run of this.cachedRunById.values()) {
+      runs.push(run.status === "started" ? { ...run, status: "interrupted" } : run);
     }
-    if (activeRun?.status === "started") {
-      activeRun = { ...activeRun, status: "interrupted" };
-    }
-    return {
+    this.cachedSnapshot = {
       sessionId: this.sessionId,
       projectPath: this.projectPath,
-      events,
+      events: this.cachedEvents,
       ...(context === undefined || this.corruption !== null ? {} : { messages: context.messages, ...(context.compaction === undefined ? {} : { compaction: context.compaction }) }),
       ...(activeRun === undefined ? {} : { activeRun }),
-      runs: [...runById.values()].map((run) => run.status === "started" ? { ...run, status: "interrupted" as const } : run),
+      runs,
       incomplete: this.corruption !== null,
       corruption: this.corruption,
     };
+    return this.cachedSnapshot;
   }
 
   appendEvent(value: HistoryEvent): void { this.append(value); }
@@ -156,13 +176,17 @@ export class DesktopHistory {
     if (this.closed) throw new Error("Desktop history is closed.");
     if (this.corruption !== null) throw new Error("历史记录不完整或写入状态未知，已进入只读恢复状态。");
     const entry: Entry = { version: FORMAT_VERSION, value: redact(value) as typeof value };
-    const fd = openSync(this.logPath, constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    if (O_NOFOLLOW_FLAG === 0 && lstatSync(this.logPath).isSymbolicLink()) {
+      throw new Error("历史日志不能是符号链接。");
+    }
+    const fd = openSync(this.logPath, constants.O_WRONLY | constants.O_APPEND | O_NOFOLLOW_FLAG | O_NONBLOCK_FLAG);
     try {
       const stat = fstatSync(fd);
       if (!stat.isFile()) throw new Error("历史日志不是普通文件。");
       const offset = stat.size;
       // The durable marker establishes the last reliable prefix before any log bytes are written.
       this.corruption = "uncertain";
+      this.cachedSnapshot = undefined;
       const markerFd = openSync(this.intentPath, "wx", 0o600);
       try {
         writeAll(markerFd, Buffer.from(JSON.stringify({ version: FORMAT_VERSION, offset })));
@@ -173,10 +197,12 @@ export class DesktopHistory {
       fsyncSync(fd);
       closeSync(fd);
       this.entries.push(entry);
+      this.indexEntry(entry);
       unlinkSync(this.intentPath);
       // The log fsync is the commit point. An unsynced marker deletion may
       // reappear after power loss, in which case recovery remains conservative.
       this.corruption = null;
+      this.cachedSnapshot = undefined;
     } catch (error) {
       try { closeSync(fd); } catch { /* Preserve the original failure. */ }
       throw error;
@@ -194,6 +220,8 @@ function writeAll(fd: number, bytes: Buffer): void {
 }
 
 function syncDirectory(path: string): void {
+  // Windows NTFS does not support fsync on read-only directory handles (EPERM).
+  if (process.platform === "win32") return;
   const fd = openSync(path, "r");
   try { fsyncSync(fd); } finally { closeSync(fd); }
 }
@@ -211,8 +239,16 @@ function readIntent(path: string): { offset: number } | undefined {
 }
 
 function readRegularFile(path: string): Buffer | undefined {
+  if (O_NOFOLLOW_FLAG === 0) {
+    try {
+      if (lstatSync(path).isSymbolicLink()) throw new Error("历史文件不能是符号链接。");
+    } catch (statError) {
+      if ((statError as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw statError;
+    }
+  }
   let fd: number;
-  try { fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
+  try { fd = openSync(path, constants.O_RDONLY | O_NOFOLLOW_FLAG | O_NONBLOCK_FLAG); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
       // A dangling symlink is an existing, untrusted entry, not an absent file.
@@ -323,11 +359,34 @@ function validCompaction(value: unknown, messages: readonly unknown[]): boolean 
 }
 
 function redact<T>(value: T): T {
-  const secret = /(sk-[A-Za-z0-9_-]{12,}|Bearer\s+[A-Za-z0-9._~+/-]+=*|(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret)(["']?\s*[:=]\s*["']?)[^\s,"'}]{6,})/gi;
   const walk = (item: unknown): unknown => {
-    if (typeof item === "string") return item.replace(secret, "[REDACTED]");
-    if (Array.isArray(item)) return item.map(walk);
-    if (typeof item === "object" && item !== null) return Object.fromEntries(Object.entries(item).map(([key, child]) => [key, /^(api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret)$/i.test(key) ? "[REDACTED]" : walk(child)]));
+    if (typeof item === "string") {
+      if (!SECRET_QUICK_HINT.test(item)) return item;
+      SECRET_VALUE_PATTERN.lastIndex = 0;
+      return item.replace(SECRET_VALUE_PATTERN, "[REDACTED]");
+    }
+    if (Array.isArray(item)) {
+      let changed = false;
+      const out = new Array<unknown>(item.length);
+      for (let i = 0; i < item.length; i += 1) {
+        const next = walk(item[i]);
+        if (next !== item[i]) changed = true;
+        out[i] = next;
+      }
+      return changed ? out : item;
+    }
+    if (typeof item === "object" && item !== null) {
+      const entries = Object.entries(item);
+      let changed = false;
+      const out: Record<string, unknown> = {};
+      for (let i = 0; i < entries.length; i += 1) {
+        const [key, child] = entries[i]!;
+        const next = SECRET_KEY_PATTERN.test(key) ? "[REDACTED]" : walk(child);
+        if (next !== child) changed = true;
+        out[key] = next;
+      }
+      return changed ? out : item;
+    }
     return item;
   };
   return walk(value) as T;

@@ -5,9 +5,18 @@ import type { IpcFailure } from "../protocol/messages.js";
 import type { DesktopProviderConfig } from "./provider-config.js";
 
 export async function readProviderAvailability(config: DesktopProviderConfig, environment: NodeJS.ProcessEnv, defaultProvider: string) {
-  const providers = await Promise.all(defaultProviderRegistry.ids().map(async (provider) => {
+  const ids = defaultProviderRegistry.ids();
+  let profileMap: ReadonlyMap<string, Promise<import("./provider-config.js").DesktopProviderProfile | undefined>> | undefined;
+  let configLoadFailed = false;
+  try {
+    profileMap = await config.readProvidersMap(ids);
+  } catch {
+    configLoadFailed = true;
+  }
+  const providers = await Promise.all(ids.map(async (provider) => {
     try {
-      const profile = await config.readProvider(provider);
+      if (configLoadFailed) throw new Error("Unable to read desktop provider config.");
+      const profile = await profileMap?.get(provider);
       await resolveDesktopProvider({
         provider, environment, model: profile?.model, baseURL: profile?.baseURL,
         desktopApiKey: profile?.apiKey, importedDeepSeekKey: profile?.encrypted ? profile.apiKey : undefined,

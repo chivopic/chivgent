@@ -333,7 +333,7 @@ export class HostService {
     const onEvent = (event: AgentEvent): void => {
       this.sequence += 1;
       const stored: HistoryEvent = { type: "event", sequence: this.sequence, runId, event };
-      this.timelineEvents.push(stored);
+      this.recordTimelineEvent(stored);
       try {
         // Streaming text stays in host memory for refresh snapshots; terminal and tool state is journaled.
         if (event.type !== "message_update") this.history?.appendEvent(stored);
@@ -408,7 +408,7 @@ export class HostService {
           this.cachedMessages = this.session.session.messages;
           this.cachedCompaction = this.session.session.compactionCheckpoint;
           this.loadedHistory = this.history?.snapshot() ?? this.loadedHistory;
-          const terminal = [...this.timelineEvents].reverse().find((item) => item.runId === runId && item.event.type === "agent_end");
+          const terminal = findLastTerminalEvent(this.timelineEvents, runId);
           const status = terminal?.event.type === "agent_end" && terminal.event.status === "completed" ? "completed" : "interrupted";
           this.history?.saveRun({ type: "run", runId, prompt: request.prompt, status });
         } finally {
@@ -481,7 +481,7 @@ export class HostService {
       this.historyNotice = undefined;
       this.loadedHistory = this.history?.snapshot();
       this.timelineEvents = [...(this.loadedHistory?.events ?? [])];
-      this.sequence = Math.max(this.sequence, ...this.timelineEvents.map((event) => event.sequence), 0);
+      this.sequence = maxEventSequence(this.sequence, this.timelineEvents);
       this.session = undefined;
       this.sessionConfigKey = undefined;
       this.cachedMessages = undefined;
@@ -504,7 +504,7 @@ export class HostService {
       this.projectPath = canonical;
       this.loadedHistory = history.snapshot();
       this.timelineEvents = [...this.loadedHistory.events];
-      this.sequence = Math.max(0, ...this.timelineEvents.map((event) => event.sequence));
+      this.sequence = maxEventSequence(0, this.timelineEvents);
     } catch (error: unknown) {
       this.historyNotice = `无法恢复上次项目历史：${error instanceof Error ? error.message : "未知错误"}`;
     }
@@ -537,6 +537,31 @@ export class HostService {
       incomplete: history.incomplete,
       corruption: history.corruption,
     };
+  }
+
+  private recordTimelineEvent(stored: HistoryEvent): void {
+    // Coalesce consecutive streaming message_update chunks for the same (runId, turn)
+    // in the in-memory snapshot buffer so long responses serialize as 1 event instead of thousands.
+    if (stored.event.type === "message_update" && this.timelineEvents.length > 0) {
+      const previous = this.timelineEvents[this.timelineEvents.length - 1]!;
+      if (
+        previous.runId === stored.runId &&
+        previous.event.type === "message_update" &&
+        previous.event.turn === stored.event.turn
+      ) {
+        this.timelineEvents[this.timelineEvents.length - 1] = {
+          type: "event",
+          sequence: stored.sequence,
+          runId: stored.runId,
+          event: {
+            ...previous.event,
+            delta: previous.event.delta + stored.event.delta,
+          },
+        };
+        return;
+      }
+    }
+    this.timelineEvents.push(stored);
   }
 
   private sessionId(): string {
@@ -643,6 +668,23 @@ interface ActiveRun {
   readonly prompt: string;
   readonly controller: AbortController;
   readonly done: Promise<void>;
+}
+
+function findLastTerminalEvent(events: readonly HistoryEvent[], runId: string): HistoryEvent | undefined {
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const item = events[i]!;
+    if (item.runId === runId && item.event.type === "agent_end") return item;
+  }
+  return undefined;
+}
+
+function maxEventSequence(base: number, events: readonly HistoryEvent[]): number {
+  let max = base;
+  for (let i = 0; i < events.length; i += 1) {
+    const seq = events[i]!.sequence;
+    if (seq > max) max = seq;
+  }
+  return max;
 }
 
 function readRequestId(value: unknown): string | undefined {

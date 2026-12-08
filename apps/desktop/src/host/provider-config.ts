@@ -58,6 +58,20 @@ export class DesktopProviderConfig {
     return profile === undefined ? undefined : this.resolve(profile);
   }
 
+  /**
+   * Reads the profile file once and resolves only the requested providers.
+   * Avoids N concurrent disk reads and JSON parses during startup availability checks.
+   */
+  async readProvidersMap(providers: readonly string[]): Promise<ReadonlyMap<string, Promise<DesktopProviderProfile | undefined>>> {
+    const stored = (await this.readWithPath()).profiles;
+    const resolved = new Map<string, Promise<DesktopProviderProfile | undefined>>();
+    for (const id of providers) {
+      const entry = stored[id];
+      resolved.set(id, entry === undefined ? Promise.resolve(undefined) : this.resolve(entry));
+    }
+    return resolved;
+  }
+
   private async resolve(profile: StoredProfile): Promise<DesktopProviderProfile> {
     if (profile.encryptedApiKey === undefined) return profile;
     if (this.codec === undefined) throw new Error("系统凭证存储不可用。");
@@ -166,17 +180,20 @@ export class DesktopProviderConfig {
   }
 
   private async writeAtomically(destination: string, profiles: Record<string, StoredProfile>): Promise<void> {
+    const isWindows = process.platform === "win32";
     await mkdir(dirname(destination), { recursive: true, mode: 0o700 });
-    await chmod(dirname(destination), 0o700);
+    if (!isWindows) await chmod(dirname(destination), 0o700);
     const temporary = `${destination}.${randomUUID()}.tmp`;
     try {
       const handle = await open(temporary, "wx", 0o600);
       try { await handle.writeFile(`${JSON.stringify(profiles, null, 2)}\n`, "utf8"); await handle.sync(); }
       finally { await handle.close(); }
-      await chmod(temporary, 0o600);
+      if (!isWindows) await chmod(temporary, 0o600);
       await rename(temporary, destination);
-      const directory = await open(dirname(destination), "r");
-      try { await directory.sync(); } finally { await directory.close(); }
+      if (!isWindows) {
+        const directory = await open(dirname(destination), "r");
+        try { await directory.sync(); } finally { await directory.close(); }
+      }
     } catch (error: unknown) {
       await unlink(temporary).catch(() => undefined);
       throw error;

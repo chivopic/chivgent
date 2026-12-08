@@ -18,7 +18,7 @@ describe("desktop provider configuration", () => {
     expect(JSON.stringify(config.statusSync())).not.toContain("fake-desktop-secret");
     const file = join(root, "provider-profiles.json");
     expect(JSON.parse(await readFile(file, "utf8"))["openai-compatible"].apiKey).toBe("fake-desktop-secret");
-    expect((await stat(file)).mode & 0o777).toBe(0o600);
+    if (process.platform !== "win32") expect((await stat(file)).mode & 0o777).toBe(0o600);
   });
 
   it("preserves other providers and refuses invalid endpoints without changing the file", async () => {

@@ -18,6 +18,22 @@ async function git(cwd: string, ...args: string[]): Promise<void> {
   await promisify(execFile)("git", args, { cwd, env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } });
 }
 
+function canCreateFileSymlink(): boolean {
+  if (process.platform !== "win32") return true;
+  const dir = mkdtempSync(join(tmpdir(), "chivgent-symlink-probe-"));
+  try {
+    const target = join(dir, "t.txt");
+    writeFileSync(target, "x");
+    symlinkSync(target, join(dir, "l.txt"));
+    return true;
+  } catch {
+    return false;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+const supportsFileSymlink = canCreateFileSymlink();
+
 describe("workspace review", () => {
   it("shows staged, unstaged, and bounded untracked text changes", async () => {
     const root = temporaryRoot();
@@ -65,14 +81,14 @@ describe("workspace review", () => {
     mkdirSync(join(root, ".agents")); writeFileSync(join(root, ".agents", "secret.txt"), "SECRET_AGENTS_VALUE");
     mkdirSync(join(root, ".codex")); writeFileSync(join(root, ".codex", "secret.txt"), "SECRET_CODEX_VALUE");
     const outside = join(temporaryRoot(), "outside.txt"); writeFileSync(outside, "OUTSIDE_PATH_SECRET_VALUE");
-    symlinkSync(outside, join(root, "escape.txt"));
+    if (supportsFileSymlink) symlinkSync(outside, join(root, "escape.txt"));
     const result = await readWorkspaceReview(root);
     expect(result.kind).toBe("git");
     if (result.kind !== "git") return;
     expect(result.untracked).toEqual(expect.arrayContaining([
       expect.objectContaining({ path: "large.txt", kind: "too-large" }),
       expect.objectContaining({ path: "binary.bin", kind: "binary" }),
-      expect.objectContaining({ path: "escape.txt", kind: "unsafe" }),
+      ...(supportsFileSymlink ? [expect.objectContaining({ path: "escape.txt", kind: "unsafe" })] : []),
     ]));
     for (const protectedPath of [".env", ".ssh/id_ed25519", ".agents/secret.txt", ".codex/secret.txt"]) {
       expect(JSON.stringify(result)).not.toContain(protectedPath);
