@@ -1,4 +1,4 @@
-import { appendFile, mkdir, readFile, readdir, stat } from "node:fs/promises";
+import { appendFile, mkdir, open, readFile, readdir, stat } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { AgentEvent } from "./events.js";
@@ -13,6 +13,33 @@ export const SESSION_FORMAT_VERSION = 1;
 const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const SESSIONS_DIRECTORY = "sessions";
 const DEFAULT_LIST_LIMIT = 20;
+const STAT_CONCURRENCY = 32;
+const SUMMARY_CONCURRENCY = 8;
+const HEADER_PROBE_BYTES = 4 * 1024;
+const STREAM_CHUNK_BYTES = 512 * 1024;
+const PREFIX_LOOKAHEAD_BYTES = 64;
+
+const SUMMARY_RECORD_TYPES = new Set([
+  "session",
+  "session_rename",
+  "session_plan_mode",
+  "session_clear",
+  "agent_start",
+]);
+
+const TRANSCRIPT_METADATA_TYPES = new Set([
+  "session",
+  "session_rename",
+  "session_plan_mode",
+  "session_clear",
+  "agent_start",
+]);
+
+const TRANSCRIPT_STATE_TYPES = new Set([
+  "agent_end",
+  "session_usage",
+  "session_compaction",
+]);
 
 export interface SessionHeader {
   readonly type: "session";
@@ -151,54 +178,334 @@ export class FileSessionStore implements SessionStore {
       throw error;
     }
 
-    const summaries: SessionSummary[] = [];
-    for (const file of files) {
-      if (!file.endsWith(".jsonl")) {
-        continue;
-      }
-      const summary = await this.summarise(path.join(this.directory, file));
-      if (summary === undefined) {
-        continue;
-      }
-      if (options.cwd !== undefined && summary.cwd !== options.cwd) {
-        continue;
-      }
-      summaries.push(summary);
+    const jsonlFiles = files.filter((file) => file.endsWith(".jsonl"));
+    const limit = options.limit ?? DEFAULT_LIST_LIMIT;
+    if (jsonlFiles.length === 0 || limit === 0) {
+      return [];
     }
 
-    return summaries
-      .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt))
-      .slice(0, options.limit ?? DEFAULT_LIST_LIMIT);
+    const candidates = await statCandidates(this.directory, jsonlFiles);
+    candidates.sort(
+      (left, right) =>
+        right.updatedAt.localeCompare(left.updatedAt) || left.index - right.index,
+    );
+
+    const summaries: SessionSummary[] = [];
+    const scratchBuffers: Array<Buffer | undefined> = Array.from(
+      { length: SUMMARY_CONCURRENCY },
+      () => undefined,
+    );
+    let cursor = 0;
+    while (cursor < candidates.length) {
+      if (limit >= 0 && summaries.length >= limit) {
+        break;
+      }
+      const batchSize =
+        limit >= 0
+          ? Math.min(limit - summaries.length, SUMMARY_CONCURRENCY, candidates.length - cursor)
+          : Math.min(SUMMARY_CONCURRENCY, candidates.length - cursor);
+      const batch = candidates.slice(cursor, cursor + batchSize);
+      cursor += batchSize;
+
+      const results = await Promise.all(
+        batch.map((candidate, slot) =>
+          this.summarise(candidate.file, candidate.updatedAt, candidate.size, options.cwd, slot, scratchBuffers),
+        ),
+      );
+      for (const summary of results) {
+        if (summary === undefined) {
+          continue;
+        }
+        if (options.cwd !== undefined && summary.cwd !== options.cwd) {
+          continue;
+        }
+        summaries.push(summary);
+      }
+    }
+
+    return limit >= 0 ? summaries : summaries.slice(0, limit);
   }
 
-  private async summarise(file: string): Promise<SessionSummary | undefined> {
-    let transcript: SessionTranscript | undefined;
-    let updatedAt: string;
+  private async summarise(
+    file: string,
+    updatedAt: string,
+    sizeHint: number,
+    expectedCwd?: string,
+    bufferSlot = 0,
+    scratchBuffers?: Array<Buffer | undefined>,
+  ): Promise<SessionSummary | undefined> {
+    let header: SessionHeader | undefined;
+    let headerSeen = false;
+    let title: string | undefined;
+    let planMode = false;
+    let promptCount = 0;
+    let lastPrompt: string | undefined;
+
+    const applySummaryLine = (line: string): void => {
+      if (line.trim().length === 0) {
+        return;
+      }
+      let record: unknown;
+      try {
+        record = JSON.parse(line);
+      } catch {
+        return;
+      }
+      if (!isTypedRecord(record)) {
+        return;
+      }
+      if (record.type === "session") {
+        header = toHeader(record);
+        headerSeen = header !== undefined;
+      } else if (record.type === "session_rename" && isValidTitleRecord(record)) {
+        title = record.title;
+      } else if (
+        record.type === "session_plan_mode" &&
+        "enabled" in record &&
+        typeof record.enabled === "boolean"
+      ) {
+        planMode = record.enabled;
+      } else if (record.type === "session_clear") {
+        promptCount = 0;
+        lastPrompt = undefined;
+      } else if (
+        record.type === "agent_start" &&
+        "prompt" in record &&
+        typeof record.prompt === "string"
+      ) {
+        promptCount += 1;
+        lastPrompt = record.prompt;
+      }
+    };
+
     try {
-      transcript = parseTranscript(await readFile(file, "utf8"));
-      updatedAt = (await stat(file)).mtime.toISOString();
+      const handle = await open(file, "r");
+      try {
+        let skippingRestOfLine = false;
+        let decidedKeepLine = false;
+        const pendingChunks: Buffer[] = [];
+        let pendingLength = 0;
+
+        const resetPending = (): void => {
+          pendingChunks.length = 0;
+          pendingLength = 0;
+          decidedKeepLine = false;
+        };
+
+        const shouldAbortForCwd = (): boolean =>
+          headerSeen && expectedCwd !== undefined && header?.cwd !== expectedCwd;
+
+        const consumeChunk = (buf: Buffer): void => {
+          let offset = 0;
+          const length = buf.length;
+          while (offset < length) {
+            if (skippingRestOfLine) {
+              const newline = buf.indexOf(0x0a, offset);
+              if (newline === -1) {
+                return;
+              }
+              skippingRestOfLine = false;
+              offset = newline + 1;
+              continue;
+            }
+
+            const newline = buf.indexOf(0x0a, offset);
+            if (pendingLength > 0) {
+              if (newline !== -1) {
+                const tail = buf.subarray(offset, newline);
+                if (!decidedKeepLine) {
+                  const head = copyPrefixBytes(pendingChunks, pendingLength, tail, PREFIX_LOOKAHEAD_BYTES);
+                  if (isSummaryIgnoredBytes(head, 0, head.length, pendingLength + tail.length <= head.length)) {
+                    resetPending();
+                    offset = newline + 1;
+                    continue;
+                  }
+                }
+                pendingChunks.push(tail);
+                const full = Buffer.concat(pendingChunks, pendingLength + tail.length);
+                resetPending();
+                applySummaryLine(full.toString("utf8"));
+                if (shouldAbortForCwd()) {
+                  return;
+                }
+                offset = newline + 1;
+                continue;
+              }
+
+              const tail = buf.subarray(offset);
+              if (!decidedKeepLine && pendingLength + tail.length >= PREFIX_LOOKAHEAD_BYTES) {
+                const head = copyPrefixBytes(pendingChunks, pendingLength, tail, PREFIX_LOOKAHEAD_BYTES);
+                if (isSummaryIgnoredBytes(head, 0, head.length, false)) {
+                  resetPending();
+                  skippingRestOfLine = true;
+                  return;
+                }
+                decidedKeepLine = true;
+              }
+              pendingChunks.push(Buffer.from(tail));
+              pendingLength += tail.length;
+              return;
+            }
+
+            if (newline !== -1) {
+              if (!isSummaryIgnoredBytes(buf, offset, newline, true)) {
+                applySummaryLine(buf.toString("utf8", offset, newline));
+                if (shouldAbortForCwd()) {
+                  return;
+                }
+              }
+              offset = newline + 1;
+              continue;
+            }
+
+            const remaining = length - offset;
+            if (remaining >= PREFIX_LOOKAHEAD_BYTES) {
+              if (isSummaryIgnoredBytes(buf, offset, length, false)) {
+                skippingRestOfLine = true;
+                return;
+              }
+              decidedKeepLine = true;
+            }
+            pendingChunks.push(Buffer.from(buf.subarray(offset)));
+            pendingLength = remaining;
+            return;
+          }
+        };
+
+        let chunkBuffer = scratchBuffers?.[bufferSlot];
+        let firstRead = true;
+        while (true) {
+          const targetBytes =
+            firstRead && expectedCwd !== undefined && sizeHint > HEADER_PROBE_BYTES
+              ? HEADER_PROBE_BYTES
+              : Math.min(STREAM_CHUNK_BYTES, Math.max(HEADER_PROBE_BYTES, sizeHint + 64));
+          if (chunkBuffer === undefined || chunkBuffer.length < targetBytes) {
+            chunkBuffer = Buffer.allocUnsafe(targetBytes);
+            if (scratchBuffers !== undefined) {
+              scratchBuffers[bufferSlot] = chunkBuffer;
+            }
+          }
+          const { bytesRead } = await handle.read(chunkBuffer, 0, targetBytes, null);
+          firstRead = false;
+          if (bytesRead === 0) {
+            break;
+          }
+          consumeChunk(chunkBuffer.subarray(0, bytesRead));
+          if (headerSeen && expectedCwd !== undefined && header?.cwd !== expectedCwd) {
+            return undefined;
+          }
+        }
+
+        if (!skippingRestOfLine && pendingLength > 0) {
+          const full =
+            pendingChunks.length === 1
+              ? pendingChunks[0]!
+              : Buffer.concat(pendingChunks, pendingLength);
+          if (decidedKeepLine || !isSummaryIgnoredBytes(full, 0, full.length, true)) {
+            applySummaryLine(full.toString("utf8"));
+          }
+        }
+      } finally {
+        await handle.close();
+      }
     } catch (error: unknown) {
       if (isNotFound(error)) {
         return undefined;
       }
       throw error;
     }
-    if (transcript === undefined) {
+
+    if (header === undefined) {
       return undefined;
     }
 
-    const lastPrompt = transcript.prompts.at(-1);
     return {
-      id: transcript.header.id,
-      cwd: transcript.header.cwd,
-      timestamp: transcript.header.timestamp,
+      id: header.id,
+      cwd: header.cwd,
+      timestamp: header.timestamp,
       updatedAt,
-      promptCount: transcript.prompts.length,
-      planMode: transcript.planMode,
-      ...(transcript.title === undefined ? {} : { title: transcript.title }),
+      promptCount,
+      planMode,
+      ...(title === undefined ? {} : { title }),
       ...(lastPrompt === undefined ? {} : { lastPrompt }),
     };
   }
+}
+
+interface SessionFileCandidate {
+  readonly file: string;
+  readonly updatedAt: string;
+  readonly size: number;
+  readonly index: number;
+}
+
+async function statCandidates(
+  directory: string,
+  files: readonly string[],
+): Promise<SessionFileCandidate[]> {
+  const candidates: SessionFileCandidate[] = [];
+  let cursor = 0;
+  const workerCount = Math.min(STAT_CONCURRENCY, files.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (cursor < files.length) {
+      const index = cursor;
+      cursor += 1;
+      const name = files[index];
+      if (name === undefined) {
+        continue;
+      }
+      const fullPath = path.join(directory, name);
+      try {
+        const stats = await stat(fullPath);
+        candidates.push({
+          file: fullPath,
+          updatedAt: stats.mtime.toISOString(),
+          size: stats.size,
+          index,
+        });
+      } catch (error: unknown) {
+        if (!isNotFound(error)) {
+          throw error;
+        }
+      }
+    }
+  });
+  await Promise.all(workers);
+  return candidates;
+}
+
+function copyPrefixBytes(
+  chunks: readonly Buffer[],
+  chunksLength: number,
+  tail: Buffer,
+  maxBytes: number,
+): Buffer {
+  const total = Math.min(maxBytes, chunksLength + tail.length);
+  const out = Buffer.allocUnsafe(total);
+  let written = 0;
+  for (const chunk of chunks) {
+    const take = Math.min(chunk.length, total - written);
+    if (take <= 0) break;
+    chunk.copy(out, written, 0, take);
+    written += take;
+  }
+  if (written < total) {
+    tail.copy(out, written, 0, Math.min(tail.length, total - written));
+  }
+  return out;
+}
+
+function isSummaryIgnoredBytes(
+  buf: Buffer,
+  start: number,
+  end: number,
+  completeLine: boolean,
+): boolean {
+  const leadingType = peekLeadingRecordTypeBytes(buf, start, end, completeLine);
+  if (leadingType === "") {
+    return true;
+  }
+  return leadingType !== undefined && !SUMMARY_RECORD_TYPES.has(leadingType);
 }
 
 /**
@@ -211,75 +518,425 @@ export function parseTranscript(
   contents: string,
 ): SessionTranscript | undefined {
   let header: SessionHeader | undefined;
-  let messages: readonly Message[] = [];
   const prompts: string[] = [];
-  let compaction: AppliedCompaction | undefined;
-  let usage: UsageTotal | undefined;
-  let promptCount = 0;
   let title: string | undefined;
   let planMode = false;
+  const stateEntries: TranscriptStateEntry[] = [];
 
-  for (const line of contents.split("\n")) {
-    if (line.trim().length === 0) {
-      continue;
-    }
-    let record: unknown;
-    try {
-      record = JSON.parse(line);
-    } catch {
-      continue; // A truncated final line must not discard the session.
-    }
-    if (typeof record !== "object" || record === null || !("type" in record)) {
-      continue;
-    }
-
+  const applyMetadataRecord = (record: Record<string, unknown> & { readonly type: unknown }): boolean => {
     if (record.type === "session") {
       header = toHeader(record);
-    } else if (record.type === "session_rename" && "title" in record && typeof record.title === "string" && record.title.trim().length > 0 && record.title.length <= 120 && !/[\x00-\x1f\x7f]/.test(record.title)) {
-      title = record.title;
-    } else if (record.type === "session_plan_mode" && "enabled" in record && typeof record.enabled === "boolean") {
-      planMode = record.enabled;
-    } else if (record.type === "session_usage" && "usage" in record) {
-      const savedUsage = validUsage(record.usage);
-      if (savedUsage !== undefined) usage = savedUsage;
-    } else if (record.type === "session_compaction" && "compaction" in record && "transcriptHash" in record) {
-      const candidate = record as { compaction: unknown; transcriptHash: unknown; usage?: unknown };
-      if (candidate.transcriptHash === transcriptHash(messages)) compaction = validCompaction(candidate.compaction, messages);
-      const savedUsage = validUsage(candidate.usage);
-      if (savedUsage !== undefined) usage = savedUsage;
-    } else if (record.type === "session_clear") {
-      messages = [];
-      compaction = undefined;
-      usage = undefined;
+      return true;
+    }
+    if (record.type === "session_rename") {
+      if (isValidTitleRecord(record)) {
+        title = record.title;
+      }
+      return true;
+    }
+    if (record.type === "session_plan_mode") {
+      if ("enabled" in record && typeof record.enabled === "boolean") {
+        planMode = record.enabled;
+      }
+      return true;
+    }
+    if (record.type === "session_clear") {
       prompts.length = 0;
-      promptCount = 0;
-    } else if (record.type === "agent_start" && "prompt" in record) {
-      if (typeof record.prompt === "string") {
+      stateEntries.length = 0;
+      return true;
+    }
+    if (record.type === "agent_start") {
+      if ("prompt" in record && typeof record.prompt === "string") {
         prompts.push(record.prompt);
       }
-    } else if (record.type === "agent_end" && "messages" in record) {
-      if (Array.isArray(record.messages)) {
-        messages = record.messages as readonly Message[];
-        const end = record as { compaction?: unknown; sessionUsage?: unknown; compactionTranscriptHash?: unknown; usage?: unknown };
-        compaction = end.compactionTranscriptHash === transcriptHash(messages)
-          ? validCompaction(end.compaction, messages) : undefined;
-        const savedUsage = validUsage(end.sessionUsage);
+      return true;
+    }
+    return false;
+  };
+
+  let cursor = 0;
+  const totalLength = contents.length;
+  while (cursor < totalLength) {
+    const newline = contents.indexOf("\n", cursor);
+    let start = cursor;
+    let end = newline === -1 ? totalLength : newline;
+    cursor = newline === -1 ? totalLength : newline + 1;
+
+    while (start < end && isAsciiWhitespaceCode(contents.charCodeAt(start))) {
+      start += 1;
+    }
+    while (end > start && isAsciiWhitespaceCode(contents.charCodeAt(end - 1))) {
+      end -= 1;
+    }
+    if (start >= end) {
+      continue;
+    }
+
+    const leadingType = peekLeadingRecordTypeString(contents, start, end);
+    if (leadingType !== undefined) {
+      if (TRANSCRIPT_METADATA_TYPES.has(leadingType)) {
+        const record = parseTypedJsonRecord(contents.slice(start, end));
+        if (record !== undefined) {
+          applyMetadataRecord(record);
+        }
+      } else if (TRANSCRIPT_STATE_TYPES.has(leadingType)) {
+        stateEntries.push({ kind: "deferred", leadingType, start, end });
+      }
+      continue;
+    }
+
+    const slice = contents.slice(start, end);
+    if (slice.trim().length === 0) {
+      continue;
+    }
+    const record = parseTypedJsonRecord(slice);
+    if (record === undefined) {
+      continue;
+    }
+    if (!applyMetadataRecord(record) && typeof record.type === "string" && TRANSCRIPT_STATE_TYPES.has(record.type)) {
+      stateEntries.push({ kind: "parsed", record });
+    }
+  }
+
+  if (header === undefined) {
+    return undefined;
+  }
+
+  const resolved = resolveTranscriptState(contents, stateEntries);
+  const promptCount = Math.max(resolved.promptCount, prompts.length);
+  return {
+    header,
+    messages: resolved.messages,
+    prompts,
+    promptCount,
+    planMode,
+    ...(title === undefined ? {} : { title }),
+    ...(resolved.compaction === undefined ? {} : { compaction: resolved.compaction }),
+    ...(resolved.usage === undefined ? {} : { usage: resolved.usage }),
+  };
+}
+
+type TypedRecord = Record<string, unknown> & { readonly type: unknown };
+
+const INVALID_ENTRY = Symbol("invalid_entry");
+
+type TranscriptStateEntry =
+  | {
+      readonly kind: "deferred";
+      readonly leadingType: string;
+      readonly start: number;
+      readonly end: number;
+      cached?: TypedRecord | typeof INVALID_ENTRY;
+    }
+  | {
+      readonly kind: "parsed";
+      readonly record: TypedRecord;
+    };
+
+function resolveTranscriptState(
+  contents: string,
+  stateEntries: readonly TranscriptStateEntry[],
+): {
+  readonly messages: readonly Message[];
+  readonly compaction?: AppliedCompaction;
+  readonly usage?: UsageTotal;
+  readonly promptCount: number;
+} {
+  const materialize = (entry: TranscriptStateEntry): TypedRecord | undefined => {
+    if (entry.kind === "parsed") {
+      return entry.record;
+    }
+    if (entry.cached !== undefined) {
+      return entry.cached === INVALID_ENTRY ? undefined : entry.cached;
+    }
+    const parsed = parseTypedJsonRecord(contents.slice(entry.start, entry.end));
+    entry.cached = parsed ?? INVALID_ENTRY;
+    return parsed;
+  };
+
+  let lastAgentEndIndex = -1;
+  let lastAgentEnd: TypedRecord | undefined;
+  let messages: readonly Message[] = [];
+
+  for (let index = stateEntries.length - 1; index >= 0; index -= 1) {
+    const entry = stateEntries[index]!;
+    if (
+      (entry.kind === "deferred" && entry.leadingType !== "agent_end") ||
+      (entry.kind === "parsed" && entry.record.type !== "agent_end")
+    ) {
+      continue;
+    }
+    const record = materialize(entry);
+    if (record !== undefined && record.type === "agent_end" && "messages" in record && Array.isArray(record.messages)) {
+      lastAgentEndIndex = index;
+      lastAgentEnd = record;
+      messages = record.messages as readonly Message[];
+      break;
+    }
+  }
+
+  let promptCount = 0;
+  for (let index = lastAgentEndIndex; index >= 0; index -= 1) {
+    const entry = stateEntries[index]!;
+    if (
+      (entry.kind === "deferred" && entry.leadingType !== "agent_end") ||
+      (entry.kind === "parsed" && entry.record.type !== "agent_end")
+    ) {
+      continue;
+    }
+    const record = materialize(entry);
+    if (
+      record !== undefined &&
+      record.type === "agent_end" &&
+      "messages" in record &&
+      Array.isArray(record.messages) &&
+      typeof record.promptCount === "number" &&
+      Number.isSafeInteger(record.promptCount)
+    ) {
+      promptCount = record.promptCount;
+      break;
+    }
+  }
+
+  let usage: UsageTotal | undefined;
+  if (lastAgentEndIndex >= 0) {
+    const incrementalRuns: Array<UsageTotal | undefined> = [];
+    for (let index = lastAgentEndIndex; index >= 0; index -= 1) {
+      const record = materialize(stateEntries[index]!);
+      if (record === undefined) {
+        continue;
+      }
+      if (record.type === "agent_end" && "messages" in record && Array.isArray(record.messages)) {
+        const savedUsage = validUsage(record.sessionUsage);
         if (savedUsage !== undefined) {
           usage = savedUsage;
-        } else {
-          const runUsage = validUsage(end.usage);
-          usage = addUsage(usage, runUsage?.usage);
-          if (runUsage?.complete === false) usage = { usage: usage.usage, complete: false };
+          break;
         }
-        if (Number.isSafeInteger((record as { promptCount?: unknown }).promptCount)) {
-          promptCount = (record as unknown as { promptCount: number }).promptCount;
+        incrementalRuns.push(validUsage(record.usage));
+      } else if (record.type === "session_usage" && "usage" in record) {
+        const savedUsage = validUsage(record.usage);
+        if (savedUsage !== undefined) {
+          usage = savedUsage;
+          break;
         }
+      } else if (record.type === "session_compaction" && "compaction" in record && "transcriptHash" in record) {
+        const savedUsage = validUsage(record.usage);
+        if (savedUsage !== undefined) {
+          usage = savedUsage;
+          break;
+        }
+      }
+    }
+    for (let index = incrementalRuns.length - 1; index >= 0; index -= 1) {
+      const runUsage = incrementalRuns[index];
+      usage = addUsage(usage, runUsage?.usage);
+      if (runUsage?.complete === false) {
+        usage = { usage: usage.usage, complete: false };
       }
     }
   }
 
-  promptCount = Math.max(promptCount, prompts.length);
-  return header === undefined ? undefined : { header, messages, prompts, promptCount, planMode, ...(title === undefined ? {} : { title }), ...(compaction === undefined ? {} : { compaction }), ...(usage === undefined ? {} : { usage }) };
+  let computedHash: string | undefined;
+  const getMessagesHash = (): string => (computedHash ??= transcriptHash(messages));
+  let compaction: AppliedCompaction | undefined;
+
+  if (lastAgentEnd !== undefined) {
+    compaction =
+      typeof lastAgentEnd.compactionTranscriptHash === "string" &&
+      lastAgentEnd.compaction !== undefined &&
+      lastAgentEnd.compactionTranscriptHash === getMessagesHash()
+        ? validCompaction(lastAgentEnd.compaction, messages)
+        : undefined;
+  }
+
+  for (let index = lastAgentEndIndex + 1; index < stateEntries.length; index += 1) {
+    const record = materialize(stateEntries[index]!);
+    if (record === undefined) {
+      continue;
+    }
+    if (record.type === "session_usage" && "usage" in record) {
+      const savedUsage = validUsage(record.usage);
+      if (savedUsage !== undefined) {
+        usage = savedUsage;
+      }
+    } else if (record.type === "session_compaction" && "compaction" in record && "transcriptHash" in record) {
+      if (typeof record.transcriptHash === "string" && record.transcriptHash === getMessagesHash()) {
+        compaction = validCompaction(record.compaction, messages);
+      }
+      const savedUsage = validUsage(record.usage);
+      if (savedUsage !== undefined) {
+        usage = savedUsage;
+      }
+    }
+  }
+
+  return {
+    messages,
+    promptCount,
+    ...(compaction === undefined ? {} : { compaction }),
+    ...(usage === undefined ? {} : { usage }),
+  };
+}
+
+function parseTypedJsonRecord(line: string): TypedRecord | undefined {
+  let record: unknown;
+  try {
+    record = JSON.parse(line); // A truncated final line must not discard the session.
+  } catch {
+    return undefined;
+  }
+  return isTypedRecord(record) ? record : undefined;
+}
+
+function isTypedRecord(value: unknown): value is TypedRecord {
+  return typeof value === "object" && value !== null && "type" in value;
+}
+
+function isValidTitleRecord(record: TypedRecord): record is TypedRecord & { readonly title: string } {
+  return (
+    "title" in record &&
+    typeof record.title === "string" &&
+    record.title.trim().length > 0 &&
+    record.title.length <= 120 &&
+    !/[\x00-\x1f\x7f]/.test(record.title)
+  );
+}
+
+function isAsciiWhitespaceCode(code: number): boolean {
+  return code === 0x20 || code === 0x09 || code === 0x0d;
+}
+
+function isLowerTypeCode(code: number): boolean {
+  return (code >= 0x61 && code <= 0x7a) || code === 0x5f;
+}
+
+function peekLeadingRecordTypeBytes(
+  buf: Buffer,
+  start: number,
+  end: number,
+  completeLine: boolean,
+): string | undefined {
+  let cursor = start;
+  while (cursor < end && isAsciiWhitespaceCode(buf[cursor]!)) {
+    cursor += 1;
+  }
+  if (cursor >= end) {
+    return completeLine ? "" : undefined;
+  }
+  if (buf[cursor] !== 0x7b) {
+    return undefined;
+  }
+  cursor += 1;
+  while (cursor < end && isAsciiWhitespaceCode(buf[cursor]!)) {
+    cursor += 1;
+  }
+  if (
+    cursor + 6 > end ||
+    buf[cursor] !== 0x22 ||
+    buf[cursor + 1] !== 0x74 ||
+    buf[cursor + 2] !== 0x79 ||
+    buf[cursor + 3] !== 0x70 ||
+    buf[cursor + 4] !== 0x65 ||
+    buf[cursor + 5] !== 0x22
+  ) {
+    return undefined;
+  }
+  cursor += 6;
+  while (cursor < end && isAsciiWhitespaceCode(buf[cursor]!)) {
+    cursor += 1;
+  }
+  if (cursor >= end || buf[cursor] !== 0x3a) {
+    return undefined;
+  }
+  cursor += 1;
+  while (cursor < end && isAsciiWhitespaceCode(buf[cursor]!)) {
+    cursor += 1;
+  }
+  if (cursor >= end || buf[cursor] !== 0x22) {
+    return undefined;
+  }
+  cursor += 1;
+  const typeStart = cursor;
+  while (cursor < end && isLowerTypeCode(buf[cursor]!)) {
+    cursor += 1;
+  }
+  if (cursor === typeStart || cursor >= end || buf[cursor] !== 0x22) {
+    return undefined;
+  }
+  const typeEnd = cursor;
+  cursor += 1;
+  while (cursor < end && isAsciiWhitespaceCode(buf[cursor]!)) {
+    cursor += 1;
+  }
+  if (cursor >= end) {
+    return undefined;
+  }
+  const delimiter = buf[cursor]!;
+  if (delimiter !== 0x2c && delimiter !== 0x7d) {
+    return undefined;
+  }
+  return buf.toString("latin1", typeStart, typeEnd);
+}
+
+function peekLeadingRecordTypeString(
+  text: string,
+  start: number,
+  end: number,
+): string | undefined {
+  let cursor = start;
+  if (cursor >= end || text.charCodeAt(cursor) !== 0x7b) {
+    return undefined;
+  }
+  cursor += 1;
+  while (cursor < end && isAsciiWhitespaceCode(text.charCodeAt(cursor))) {
+    cursor += 1;
+  }
+  if (
+    cursor + 6 > end ||
+    text.charCodeAt(cursor) !== 0x22 ||
+    text.charCodeAt(cursor + 1) !== 0x74 ||
+    text.charCodeAt(cursor + 2) !== 0x79 ||
+    text.charCodeAt(cursor + 3) !== 0x70 ||
+    text.charCodeAt(cursor + 4) !== 0x65 ||
+    text.charCodeAt(cursor + 5) !== 0x22
+  ) {
+    return undefined;
+  }
+  cursor += 6;
+  while (cursor < end && isAsciiWhitespaceCode(text.charCodeAt(cursor))) {
+    cursor += 1;
+  }
+  if (cursor >= end || text.charCodeAt(cursor) !== 0x3a) {
+    return undefined;
+  }
+  cursor += 1;
+  while (cursor < end && isAsciiWhitespaceCode(text.charCodeAt(cursor))) {
+    cursor += 1;
+  }
+  if (cursor >= end || text.charCodeAt(cursor) !== 0x22) {
+    return undefined;
+  }
+  cursor += 1;
+  const typeStart = cursor;
+  while (cursor < end && isLowerTypeCode(text.charCodeAt(cursor))) {
+    cursor += 1;
+  }
+  if (cursor === typeStart || cursor >= end || text.charCodeAt(cursor) !== 0x22) {
+    return undefined;
+  }
+  const typeEnd = cursor;
+  cursor += 1;
+  while (cursor < end && isAsciiWhitespaceCode(text.charCodeAt(cursor))) {
+    cursor += 1;
+  }
+  if (cursor >= end) {
+    return undefined;
+  }
+  const delimiter = text.charCodeAt(cursor);
+  if (delimiter !== 0x2c && delimiter !== 0x7d) {
+    return undefined;
+  }
+  return text.slice(typeStart, typeEnd);
 }
 
 function validCompaction(value: unknown, messages: readonly Message[]): AppliedCompaction | undefined {
