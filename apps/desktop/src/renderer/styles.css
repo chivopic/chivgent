@@ -717,7 +717,8 @@ button:focus-visible, textarea:focus-visible, input:focus-visible, select:focus-
 .meta-provider { font-weight: 550; }
 .meta-sep { opacity: 0.45; }
 .meta-model { overflow: hidden; text-overflow: ellipsis; }
-.meta-perm {
+.meta-perm,
+.meta-web-search {
   flex-shrink: 0;
   border-radius: 999px;
   padding: 2px 8px;
@@ -725,6 +726,7 @@ button:focus-visible, textarea:focus-visible, input:focus-visible, select:focus-
   color: var(--mute);
   background: var(--surface-subtle);
 }
+.meta-web-search { color: var(--ink-soft); white-space: nowrap; }
 .meta-perm.perm-ask-first { color: #9b6043; background: var(--accent-soft); }
 .meta-perm.perm-workspace { color: #3f6e53; background: #e7eee8; }
 :root[data-theme="dark"] .meta-perm.perm-workspace { color: #8ac9a3; background: #1e2d24; }

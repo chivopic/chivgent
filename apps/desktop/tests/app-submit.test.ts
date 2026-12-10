@@ -98,13 +98,17 @@ describe("App submit flow", () => {
 
   it("guides a first launch through DeepSeek setup and sends the first message with it", async () => {
     const initialize = api.initialize;
+    let connected = false;
     api.initialize = async () => {
       const result = await initialize();
-      publishEvent({ type: "initialized", defaultProvider: "openai", capabilities: ["real-agent"], readyProviders: [] });
+      const providers = connected ? ["deepseek"] : [];
+      publishEvent({ type: "initialized", defaultProvider: "openai", capabilities: ["real-agent"],
+        readyProviders: providers, webSearchProviders: providers });
       return result;
     };
     let tree = await renderApp();
     expect(find(tree, "provider-setup"), "missing model credentials should show provider setup before sending").not.toBeNull();
+    expect(findByText(tree, "联网搜索")).toBeNull();
     expect(find(tree, "send").props.disabled).toBe(true);
     findByLabel(tree, "模型供应商").props.onChange({ target: { value: "deepseek" } });
     tree = await renderApp();
@@ -114,7 +118,10 @@ describe("App submit flow", () => {
     tree = await renderApp();
     api.connectDeepSeek = vi.fn()
       .mockResolvedValueOnce({ ok: false, code: "invalid_key", message: "DeepSeek 拒绝了此 API Key。" })
-      .mockResolvedValueOnce({ ok: true, value: { type: "provider-profile-saved", profile: { provider: "deepseek", model: "deepseek-flash", configured: true } } });
+      .mockImplementationOnce(async () => {
+        connected = true;
+        return { ok: true, value: { type: "provider-profile-saved", profile: { provider: "deepseek", model: "deepseek-flash", configured: true } } };
+      });
     await find(tree, "provider-setup").props.onSubmit({ preventDefault() {} });
     tree = await renderApp();
     expect(find(tree, "provider-setup-error").props.children).toContain("拒绝");
@@ -123,10 +130,27 @@ describe("App submit flow", () => {
     tree = await renderApp();
     expect(api.connectDeepSeek).toHaveBeenLastCalledWith("sk-test-desktop");
     expect(find(tree, "provider-setup")).toBeNull();
+    expect(findByText(tree, "联网搜索")).not.toBeNull();
     find(tree, "composer").props.onChange({ target: { value: "你好" } });
     tree = await renderApp();
     await findType(tree, "form").props.onSubmit({ preventDefault() {} });
     expect(api.start).toHaveBeenCalledWith(expect.objectContaining({ provider: "deepseek", prompt: "你好" }));
+  });
+
+  it("shows the search chip only for the selected provider with search availability", async () => {
+    await renderApp();
+    publishEvent({ type: "initialized", defaultProvider: "openai", capabilities: ["real-agent"],
+      readyProviders: ["openai", "deepseek"], webSearchProviders: ["deepseek"] });
+    let tree = await renderApp();
+    expect(findByText(tree, "联网搜索")).toBeNull();
+    findByText(tree, "设置").props.onClick();
+    tree = await renderApp();
+    findByLabel(tree, "Provider").props.onChange({ target: { value: "deepseek" } });
+    tree = await renderApp();
+    expect(findByText(tree, "联网搜索")).not.toBeNull();
+    findByLabel(tree, "Provider").props.onChange({ target: { value: "openai" } });
+    tree = await renderApp();
+    expect(findByText(tree, "联网搜索")).toBeNull();
   });
 
   it("lets a compatible provider finish setup with an explicitly supplied session model", async () => {

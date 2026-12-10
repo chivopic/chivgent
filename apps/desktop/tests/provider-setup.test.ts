@@ -64,7 +64,9 @@ it("validates the imported key, restores it after restart, and uses it for the f
 
     const first = launchHost();
     first.service.handle({ type: "initialize", requestId: "first-launch" });
-    await vi.waitFor(() => expect(first.events).toContainEqual(expect.objectContaining({ type: "initialized", readyProviders: [] })));
+    await vi.waitFor(() => expect(first.events).toContainEqual(expect.objectContaining({
+      type: "initialized", readyProviders: [], webSearchProviders: [],
+    })));
     expect(requests).toHaveLength(0);
     first.service.handle({ type: "connect-deepseek", requestId: "invalid", apiKey: rejectedKey });
     await vi.waitFor(() => expect(first.events).toContainEqual(expect.objectContaining({ type: "error", requestId: "invalid", code: "invalid_key" })));
@@ -81,7 +83,9 @@ it("validates the imported key, restores it after restart, and uses it for the f
     environment.DEEPSEEK_API_KEY = "sk-old-environment-key";
     const restarted = launchHost();
     restarted.service.handle({ type: "initialize", requestId: "restart" });
-    await vi.waitFor(() => expect(restarted.events).toContainEqual(expect.objectContaining({ type: "initialized", defaultProvider: "deepseek", readyProviders: ["deepseek"] })));
+    await vi.waitFor(() => expect(restarted.events).toContainEqual(expect.objectContaining({
+      type: "initialized", defaultProvider: "deepseek", readyProviders: ["deepseek"], webSearchProviders: ["deepseek"],
+    })));
     expect(requests).toHaveLength(2);
     restarted.service.handle({ type: "select-project", requestId: "project", path: cwd });
     await vi.waitFor(() => expect(restarted.events).toContainEqual(expect.objectContaining({ type: "project-selected" })));

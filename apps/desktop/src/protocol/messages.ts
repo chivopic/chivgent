@@ -151,6 +151,7 @@ export interface InitializedMessage {
   readonly providerProfiles?: readonly { readonly provider: string; readonly model: string; readonly baseURL?: string; readonly configured: true }[];
   readonly providerConfigNotice?: string;
   readonly readyProviders?: readonly string[];
+  readonly webSearchProviders?: readonly string[];
   readonly sessions?: readonly SessionSummary[];
   readonly snapshot?: SessionSnapshot;
   readonly historyNotice?: string;
@@ -209,6 +210,7 @@ export interface RuntimeConfigMessage {
   readonly provider: string;
   readonly model: string;
   readonly baseURL?: string;
+  readonly webSearch?: boolean;
 }
 
 export interface InterruptedMessage {
@@ -449,6 +451,7 @@ export function isHostToMain(value: unknown): value is HostToMain {
         record.capabilities.every((capability) => typeof capability === "string") &&
         typeof record.defaultProvider === "string" &&
         (record.readyProviders === undefined || (Array.isArray(record.readyProviders) && record.readyProviders.every((provider) => typeof provider === "string"))) &&
+        (record.webSearchProviders === undefined || (Array.isArray(record.webSearchProviders) && record.webSearchProviders.every((provider) => typeof provider === "string"))) &&
         (record.compatibleBaseURL === undefined || typeof record.compatibleBaseURL === "string") &&
         (record.providerProfiles === undefined || (Array.isArray(record.providerProfiles) && record.providerProfiles.every((profile) => typeof profile === "object" && profile !== null && typeof profile.provider === "string" && typeof profile.model === "string" && profile.configured === true && !("apiKey" in profile) && !("encryptedApiKey" in profile)))) &&
         (record.providerConfigNotice === undefined || typeof record.providerConfigNotice === "string") &&
@@ -475,7 +478,10 @@ export function isHostToMain(value: unknown): value is HostToMain {
     case "workspace-review":
       return isRequestId(record.requestId) && typeof record.projectPath === "string" && isWorkspaceReview(record.review);
     case "runtime-config":
-      return typeof record.provider === "string" && record.provider.length > 0 && typeof record.model === "string" && record.model.length > 0 && (record.baseURL === undefined || typeof record.baseURL === "string");
+      return typeof record.provider === "string" && record.provider.length > 0 &&
+        typeof record.model === "string" && record.model.length > 0 &&
+        (record.baseURL === undefined || typeof record.baseURL === "string") &&
+        (record.webSearch === undefined || typeof record.webSearch === "boolean");
     case "started":
       return (
         isRequestId(record.requestId) &&
