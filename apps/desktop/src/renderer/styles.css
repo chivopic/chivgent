@@ -1023,3 +1023,58 @@ button:focus-visible, textarea:focus-visible, input:focus-visible, select:focus-
   .composer { width: calc(100% - 24px); }
   .meta-chip { max-width: 170px; }
 }
+
+/* Model list picker in Settings */
+.model-input-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: end;
+}
+.model-list-feedback {
+  margin: -4px 0 0;
+  font-size: 12px;
+  color: var(--mute);
+}
+.model-choices {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--surface-elevated);
+}
+.model-choices-filter {
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12px;
+  padding: 5px 8px;
+}
+.model-choices-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-height: 148px;
+  overflow-y: auto;
+}
+.model-choice-chip {
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--ink);
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 3px 9px;
+  cursor: pointer;
+  transition: background-color 140ms var(--ease-smooth), border-color 140ms var(--ease-smooth);
+}
+.model-choice-chip:not(:disabled):hover {
+  background: var(--accent-soft);
+  border-color: var(--accent-ring);
+}
+.model-choice-chip:disabled { opacity: .5; cursor: default; }
+.model-choices-empty { font-size: 12px; color: var(--mute); }

@@ -6,7 +6,9 @@ import { isNearBottom } from "./scroll.js";
 import { SessionUiStateStore } from "./session-ui-state.js";
 import { createStreamBatcher, type StreamBatcher } from "./stream-batcher.js";
 import { applyTheme, readInitialTheme, type ThemeMode } from "./theme.js";
-import { MAX_API_KEY_LENGTH, MAX_MODEL_LENGTH, MAX_PROMPT_LENGTH, MAX_SESSION_TITLE_LENGTH, type ApprovalMessage, type HostStatus, type HostToMain, type IpcResult, type RuntimeConfigMessage, type SessionSnapshot, type SessionSummary } from "../protocol/messages.js";
+import { beginModelList, finishModelList, type SettingsModelState } from "./model-list.js";
+import { isModelListProvider } from "../../../../src/providers/model-list-contract.js";
+import { MAX_API_KEY_LENGTH, MAX_MODEL_LENGTH, MAX_PROMPT_LENGTH, MAX_SESSION_TITLE_LENGTH, type ApprovalMessage, type HostStatus, type HostToMain, type IpcResult, type ListModelsRequest, type ModelsListedMessage, type RuntimeConfigMessage, type SessionSnapshot, type SessionSummary } from "../protocol/messages.js";
 import leafMark from "./assets/chivgent-leaf-mark.png";
 
 interface DesktopApi {
@@ -18,6 +20,7 @@ interface DesktopApi {
   archiveSession?(payload: { requestId: string; sessionId: string; archived: boolean }): Promise<IpcResult<HostToMain>>;
   connectDeepSeek(apiKey: string): Promise<IpcResult<HostToMain>>;
   saveProviderProfile(payload: { requestId: string; provider: string; model: string; apiKey?: string; baseURL?: string }): Promise<IpcResult<HostToMain>>;
+  listModels(payload: Omit<ListModelsRequest, "type">): Promise<IpcResult<ModelsListedMessage>>;
   start(payload: { requestId: string; prompt: string; provider?: string; model?: string; permissionMode?: "read-only" | "ask-first" | "workspace" }): Promise<IpcResult<HostToMain>>;
   interrupt(payload: { requestId: string; runId: string }): Promise<IpcResult<HostToMain>>;
   approvalRespond(payload: { requestId: string; hostInstanceId: string; sessionId: string; runId: string; approvalId: string; approved: boolean }): Promise<IpcResult<HostToMain>>;
@@ -67,7 +70,10 @@ export function App(): JSX.Element {
   const [compatibleEndpoint, setCompatibleEndpoint] = useState("");
   const [demoMode, setDemoMode] = useState(false);
   const [provider, setProvider] = useState("openai");
-  const [model, setModel] = useState("");
+  const [settingsModels, setSettingsModels] = useState<SettingsModelState>({ model: "", lists: {} });
+  const { model } = settingsModels;
+  const modelList = isModelListProvider(provider) ? settingsModels.lists[provider] : undefined;
+  const setModel = useCallback((value: string) => setSettingsModels((current) => ({ ...current, model: value })), []);
   const [readyProviders, setReadyProviders] = useState<readonly string[] | undefined>();
   const [webSearchProviders, setWebSearchProviders] = useState<readonly string[]>([]);
   const [setupProvider, setSetupProvider] = useState("");
@@ -75,7 +81,8 @@ export function App(): JSX.Element {
   const [connecting, setConnecting] = useState(false);
   const [setupError, setSetupError] = useState("");
   const connectPendingRef = useRef(false);
-  const [apiKey, setApiKey] = useState("");
+  const providerApiKeyRef = useRef<HTMLInputElement>(null);
+  const [hasProviderApiKey, setHasProviderApiKey] = useState(false);
   const [profileStatus, setProfileStatus] = useState("");
   const [providerConfigNotice, setProviderConfigNotice] = useState("");
   const [providerProfiles, setProviderProfiles] = useState<NonNullable<Extract<HostToMain, { type: "initialized" }>["providerProfiles"]>>([]);
@@ -539,6 +546,8 @@ export function App(): JSX.Element {
   async function saveProviderProfile(): Promise<void> {
     const api = window.chivgent;
     if (api === undefined) return;
+    const keyInput = providerApiKeyRef.current;
+    const apiKey = keyInput?.value ?? "";
     try {
       const result = await api.saveProviderProfile({ requestId: nextRequestId(), provider, model, ...(apiKey.trim() ? { apiKey } : {}),
         ...(provider === "openai-compatible" ? { baseURL: compatibleEndpoint } : {}) });
@@ -546,7 +555,10 @@ export function App(): JSX.Element {
       if (result.value.type !== "provider-profile-saved") { setProfileStatus("保存响应无效。"); return; }
       const savedProfile = result.value.profile;
       setProviderProfiles((current) => [...current.filter((item) => item.provider !== provider), savedProfile]);
-      setApiKey("");
+      if (keyInput !== null && keyInput === providerApiKeyRef.current && keyInput.value === apiKey) {
+        keyInput.value = "";
+        setHasProviderApiKey(false);
+      }
       setProviderConfigNotice("");
       if (readyProviders !== undefined) void api.initialize();
       setProfileStatus(savedProfile.recovered
@@ -555,6 +567,22 @@ export function App(): JSX.Element {
     } catch (error: unknown) {
       setProfileStatus(error instanceof Error ? error.message : "无法保存 Provider 配置。");
     }
+  }
+
+  async function listProviderModels(): Promise<void> {
+    const api = window.chivgent;
+    if (api === undefined || !isModelListProvider(provider) || modelList?.requestId !== undefined) return;
+    const request = { requestId: nextRequestId(), provider };
+    const apiKey = providerApiKeyRef.current?.value.trim();
+    const baseURL = provider === "openai-compatible" ? compatibleEndpoint.trim() : "";
+    setSettingsModels((current) => beginModelList(current, request));
+    let result: IpcResult<ModelsListedMessage>;
+    try {
+      result = await api.listModels({ ...request, ...(apiKey ? { apiKey } : {}), ...(baseURL ? { baseURL } : {}) });
+    } catch {
+      result = { ok: false, code: "host_unavailable", message: "无法获取模型列表。请检查连接后重试。" };
+    }
+    setSettingsModels((current) => finishModelList(current, request, result));
   }
 
   async function refreshWorkspaceReview(): Promise<void> {
@@ -938,7 +966,7 @@ export function App(): JSX.Element {
             {workspaceReview.review.truncated && <p role="status">未跟踪文件过多，仅显示前 500 个。</p>}
           </>}
         </section>}
-        <dialog className="details-dialog" ref={detailsDialogRef} aria-labelledby="details-title" onClose={() => setDetailPanel(null)}>
+        <dialog className="details-dialog" ref={detailsDialogRef} aria-labelledby="details-title" onClose={() => { setDetailPanel(null); setHasProviderApiKey(false); }}>
           {detailPanel === "project" && <>
             <div className="dialog-head"><div><h2 id="details-title">项目详情</h2><p>当前项目目录</p></div><button type="button" className="dialog-close" aria-label="关闭详情" onClick={() => detailsDialogRef.current?.close()}>×</button></div>
             <div className="detail-block"><span className="detail-label">项目名称</span><strong>{projectName(projectPath)}</strong></div>
@@ -951,16 +979,25 @@ export function App(): JSX.Element {
           {detailPanel === "settings" && <>
             <div className="dialog-head"><div><h2 id="details-title">会话设置</h2><p>Provider 和模型的更改仅用于下一轮运行。</p></div><button type="button" className="dialog-close" aria-label="关闭设置" onClick={() => detailsDialogRef.current?.close()}>×</button></div>
             <div className="settings-form">
-              <label>Provider <select aria-label="Provider" data-testid="provider-select" value={provider} disabled={running || connecting} onChange={(event) => { const next = event.target.value; const profile = providerProfiles.find((item) => item.provider === next); setProvider(next); setModel(profile?.model ?? ""); setCompatibleEndpoint(profile?.baseURL ?? (next === "openai-compatible" ? compatibleBaseURLRef.current : "")); setApiKey(""); setProfileStatus(""); setSetupApiKey(""); setSetupProvider(""); setSetupError(""); }}>
+              <label>Provider <select aria-label="Provider" data-testid="provider-select" value={provider} disabled={running || connecting} onChange={(event) => { const next = event.target.value; const profile = providerProfiles.find((item) => item.provider === next); setProvider(next); setModel(profile?.model ?? ""); setCompatibleEndpoint(profile?.baseURL ?? (next === "openai-compatible" ? compatibleBaseURLRef.current : "")); setHasProviderApiKey(false); setProfileStatus(""); setSetupApiKey(""); setSetupProvider(""); setSetupError(""); }}>
                 <option value="openai">OpenAI</option><option value="deepseek">DeepSeek</option><option value="openai-compatible">OpenAI compatible</option><option value="openrouter">OpenRouter</option><option value="groq">Groq</option><option value="xai">xAI</option><option value="moonshot">Moonshot</option>
               </select></label>
-              <label>Model <input aria-label="Model" data-testid="model-input" value={model} placeholder="填写 Provider 模型名称" disabled={running} onChange={(event) => setModel(event.target.value)} /></label>
+              <div className="model-input-row">
+                <label>Model <input aria-label="Model" data-testid="model-input" value={model} placeholder="填写 Provider 模型名称" disabled={running} onChange={(event) => setModel(event.target.value)} /></label>
+                <button type="button" className="secondary-action" data-testid="fetch-models" disabled={demoMode || running || connecting || modelList?.requestId !== undefined} onClick={() => void listProviderModels()}>
+                  {modelList?.requestId !== undefined ? "获取中…" : "获取模型"}
+                </button>
+              </div>
+              {modelList?.error && <p className="model-list-feedback" role="alert">{modelList.error}{modelList.models !== undefined ? " 已保留上次获取的列表。" : ""}</p>}
+              {modelList?.models?.length === 0 && !modelList.error && <p className="model-list-feedback" role="status">Provider 未返回可选模型。</p>}
+              {modelList?.models !== undefined && modelList.models.length > 0 &&
+                <ModelChoices models={modelList.models} disabled={running} onPick={setModel} />}
               <label>权限模式 <select aria-label="权限模式" data-testid="permission-mode" value={permissionMode} disabled={running} onChange={(event) => setPermissionMode(event.target.value as typeof permissionMode)}>
                 <option value="read-only">只读</option><option value="ask-first">逐项审批</option><option value="workspace">工作区自动写入</option>
               </select></label>
-              {provider === "openai-compatible" && <label>兼容 endpoint <input aria-label="兼容 endpoint" data-testid="compatible-endpoint" value={compatibleEndpoint} placeholder="https://example.com/v1" disabled={running} onChange={(event) => setCompatibleEndpoint(event.target.value)} /></label>}
-              <label>API key <input aria-label="API key" data-testid="provider-api-key" type="password" autoComplete="new-password" value={apiKey} placeholder={providerProfiles.some((item) => item.provider === provider) ? "已保存；留空保持当前密钥" : "输入 API key"} disabled={running} onChange={(event) => setApiKey(event.target.value)} /></label>
-              <button type="button" className="secondary-action" disabled={running || connecting || (apiKey.trim().length === 0 && !providerProfiles.some((item) => item.provider === provider))} onClick={() => void saveProviderProfile()}>保存 Provider 配置</button>
+              {provider === "openai-compatible" && <label>兼容 endpoint <input aria-label="兼容 endpoint" data-testid="compatible-endpoint" value={compatibleEndpoint} placeholder="https://example.com/v1" disabled={running || modelList?.requestId !== undefined} onChange={(event) => setCompatibleEndpoint(event.target.value)} /></label>}
+              <label>API key <input key={provider} ref={providerApiKeyRef} aria-label="API key" data-testid="provider-api-key" type="password" autoComplete="new-password" placeholder={providerProfiles.some((item) => item.provider === provider) ? "已保存；留空保持当前密钥" : "输入 API key"} disabled={running} onChange={(event) => setHasProviderApiKey(event.target.value.trim().length > 0)} /></label>
+              <button type="button" className="secondary-action" disabled={running || connecting || (!hasProviderApiKey && !providerProfiles.some((item) => item.provider === provider))} onClick={() => void saveProviderProfile()}>保存 Provider 配置</button>
               {providerConfigNotice && <p role="alert" data-testid="provider-config-notice">{providerConfigNotice}</p>}
               {profileStatus && <p role="status" data-testid="provider-config-status">{profileStatus}</p>}
               {runtimeConfig && <div className="detail-block" data-testid="runtime-config"><span className="detail-label">{running ? "当前运行的有效配置" : "最近一次运行的有效配置"}</span><code className="path-value">{runtimeConfig.provider} · {runtimeConfig.model}{runtimeConfig.baseURL ? ` · ${runtimeConfig.baseURL}` : ""}</code></div>}
@@ -1214,6 +1251,49 @@ function ThinkingRow(): JSX.Element {
     </div>
   );
 }
+
+const ModelChoices = memo(function ModelChoicesImpl(props: {
+  models: readonly string[];
+  disabled: boolean;
+  onPick: (model: string) => void;
+}): JSX.Element {
+  const [filter, setFilter] = useState("");
+  const needle = filter.trim().toLowerCase();
+  const visible = useMemo(
+    () => (needle.length === 0 ? props.models : props.models.filter((id) => id.toLowerCase().includes(needle))),
+    [props.models, needle],
+  );
+  return (
+    <div className="model-choices" data-testid="model-choices">
+      {props.models.length > 12 && (
+        <input
+          type="search"
+          className="model-choices-filter"
+          aria-label="筛选模型"
+          placeholder={`筛选 ${props.models.length} 个模型…`}
+          value={filter}
+          disabled={props.disabled}
+          onChange={(event) => setFilter(event.target.value)}
+        />
+      )}
+      <div className="model-choices-list" role="listbox" aria-label="可用模型列表">
+        {visible.length === 0 ? (
+          <span className="model-choices-empty">没有匹配的模型。</span>
+        ) : visible.map((id) => (
+          <button
+            key={id}
+            type="button"
+            className="model-choice-chip"
+            disabled={props.disabled}
+            onClick={() => props.onPick(id)}
+          >
+            {id}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+});
 
 function Empty(props: { hasProject: boolean; onChooseProject: () => void; disabled: boolean }): JSX.Element {
   return (

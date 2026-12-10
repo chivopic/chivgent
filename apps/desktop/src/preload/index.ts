@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer } from "electron";
 import { IPC } from "../protocol/channels.js";
-import { isHostToMain, type HostStatus, type IpcResult, type ApprovalRespondRequest } from "../protocol/messages.js";
+import { isHostToMain, type HostStatus, type IpcResult, type ApprovalRespondRequest, type ListModelsRequest, type ModelsListedMessage } from "../protocol/messages.js";
 
 export interface DesktopApi {
   initialize(): Promise<IpcResult<unknown>>;
@@ -11,6 +11,7 @@ export interface DesktopApi {
   archiveSession(payload: { requestId: string; sessionId: string; archived: boolean }): Promise<IpcResult<unknown>>;
   connectDeepSeek(apiKey: string): Promise<IpcResult<unknown>>;
   saveProviderProfile(payload: { requestId: string; provider: string; model: string; apiKey?: string; baseURL?: string }): Promise<IpcResult<unknown>>;
+  listModels(payload: Omit<ListModelsRequest, "type">): Promise<IpcResult<ModelsListedMessage>>;
   start(payload: { requestId: string; prompt: string; provider?: string; model?: string; permissionMode?: "read-only" | "ask-first" | "workspace" }): Promise<IpcResult<unknown>>;
   interrupt(payload: { requestId: string; runId: string }): Promise<IpcResult<unknown>>;
   approvalRespond(payload: Omit<ApprovalRespondRequest, "type">): Promise<IpcResult<unknown>>;
@@ -29,6 +30,7 @@ const api: DesktopApi = {
   archiveSession: (payload) => ipcRenderer.invoke(IPC.archiveSession, payload),
   connectDeepSeek: (apiKey) => ipcRenderer.invoke(IPC.connectDeepSeek, apiKey),
   saveProviderProfile: (payload) => ipcRenderer.invoke(IPC.saveProviderProfile, payload),
+  listModels: (payload) => ipcRenderer.invoke(IPC.listModels, payload),
   start: (payload) => ipcRenderer.invoke(IPC.start, payload),
   interrupt: (payload) => ipcRenderer.invoke(IPC.interrupt, payload),
   approvalRespond: (payload) => ipcRenderer.invoke(IPC.approvalRespond, payload),

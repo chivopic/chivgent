@@ -2,7 +2,7 @@
 
 更新：2026-12-11。状态：真实 Agent 运行、单项目多会话导航（新建 / 切换 / 重命名 / 归档及独立草稿与滚动恢复）、历史持久化与最小恢复、桌面内首次 DeepSeek 配置、受控文件写审批、彩色 Git Diff 工作区面板、Windows 原生可用与便携打包、流式渲染优化、安全 Markdown / 深浅主题、请求去重安全回收（#169）及单实例唤回 / 后台通知已实现；结构化提问、Shell 审批、旧 CLI 导入及签名分发仍未实现。
 
-默认运行真实 Agent，权限模式默认为只读。用户通过 main process 原生目录对话框选择项目；host 解析规范路径并为其创建 `AgentSession`，复用 CLI Provider、凭证解析、流式事件与文件工具。用户可在本次运行选择只读、逐项审批写入或工作区自动写入；逐项审批由 host 校验并在执行前可靠记录。Shell 仍未接入。Provider、模型、兼容 endpoint、API key 与权限模式可从会话设置配置。Renderer 只在密码输入框中短暂持有新输入；Node host 将 Provider 配置保存到应用 userData 的 `desktop-config-v1/provider-profiles.json`，目录权限为 0700、文件为 0600，状态读取不返回 key。配置不写入 CLI `auth.json`。启动时检查本地模型配置，缺少可用配置时显示 DeepSeek 连接表单。凭证解析详见[第 9 节](#9-审批凭证与应用生命周期)。OAuth 刷新仍未接入。
+默认运行真实 Agent，权限模式默认为只读。用户通过 main process 原生目录对话框选择项目；host 解析规范路径并为其创建 `AgentSession`，复用 CLI Provider、凭证解析、流式事件与文件工具。用户可在本次运行选择只读、逐项审批写入或工作区自动写入；逐项审批由 host 校验并在执行前可靠记录。Shell 仍未接入。Provider、模型、兼容 endpoint、API key 与权限模式可从会话设置配置；设置中的“获取模型”通过 Node host 请求 `GET <baseURL>/models`（10 秒超时、512 KiB 响应上限、拒绝重定向、凭证仅发往对应 Provider 端点且不回显密钥），返回去重排序后的模型列表供一键选择，同时保留手填输入。拉取失败时视为状态未知：保留上次成功列表，绝不清空或覆盖用户已输入的模型名。Renderer 只在密码输入框中短暂持有新输入；Node host 将 Provider 配置保存到应用 userData 的 `desktop-config-v1/provider-profiles.json`，目录权限为 0700、文件为 0600，状态读取不返回 key。配置不写入 CLI `auth.json`。启动时检查本地模型配置，缺少可用配置时显示 DeepSeek 连接表单。凭证解析详见[第 9 节](#9-审批凭证与应用生命周期)。OAuth 刷新仍未接入。
 
 每个项目在 `desktop-history-v1` 下通过原子写入的 `sessions-<projectHash>.json` 索引管理多个独立会话（支持新建、切换、重命名、归档与恢复），已有单会话 `session-<projectHash>.jsonl` 无损保留为默认会话；每个会话拥有独立多轮模型上下文、独立 JSONL 日志与前端独立草稿/滚动/展开状态。运行期间禁止新建、切换或归档当前会话；索引损坏时明确报错而非当作空历史。Provider/model 改变时用当前会话的旧 transcript 重建 session。真实运行把当前项目及版本化运行记录保存在应用 userData 下的 `desktop-history-v1`；可用 `CHIVGENT_DESKTOP_HISTORY_DIR` 为验证指定隔离目录。host 初始化时恢复所选项目最近活跃会话的原子快照与会话列表；Renderer 刷新不重新提交任务，重启只读取历史和上下文，不自动运行模型或工具。未结束运行显示 interrupted/unknown；未完成工具提示检查工作区。运行期间 host 退出、host 失败或当前 run 报错时，仍为 running 的工具立即显示“结果未知”，保留已有工具输出和部分回答；已完成或已报错的工具保持原状态。历史损坏和写入失败会显示错误，损坏日志保持只读。记录不含凭证配置字段，序列化内容会对常见 token/key 形态脱敏。离线演示仅在显式设置 `CHIVGENT_DESKTOP_DEMO=1` 时启用，当前 demo 路径不持久化。macOS arm64 `.app` 与 Windows `dir`/`portable` 本地打包未签名；这不代表公开发布或签名/安装包已通过 CI；当前桌面 CI 范围以 [workflow](../.github/workflows/ci.yml) 为准。旧 CLI 历史导入与跨进程增强见 [#68](https://github.com/chivopic/chivgent/issues/68)，UI 后续见 [#69](https://github.com/chivopic/chivgent/issues/69)。
 
@@ -175,7 +175,7 @@ M1 同一 host 只执行一个 Run，其他会话可查看、编辑草稿或等�
 | session/subscribe、unsubscribe | 原子快照与后续事件 |
 | run/start、read、interrupt | 提交、查询、取消 |
 | approval/respond | 带 hostInstanceId/sessionId/runId/approvalId 回答指定文件动作；单次消费 |
-| provider/list、status、connect-deepseek | 模型能力、脱敏配置状态与 DeepSeek 首次连接 |
+| provider/list、status、connect-deepseek、list-models | 模型能力、脱敏配置状态、DeepSeek 首次连接与从端点拉取可选模型列表 |
 | workspace/diff、file/read | 有权限边界与容量限制的只读检查 |
 | host/shutdown | 受控停止与刷新 |
 

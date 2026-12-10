@@ -6,13 +6,18 @@
  * imports so the sandboxed renderer can share it with the host.
  */
 
+import {
+  isModelListProvider, MAX_MODEL_ID_LENGTH, MAX_MODEL_LIST_BYTES, modelListEndpoint, normalizeModelId,
+  type ModelListProvider,
+} from "../../../../src/providers/model-list-contract.js";
+
 export const DESKTOP_PROTOCOL_VERSION = 1 as const;
 
 export const HOST_CAPABILITIES = ["project-select", "sessions", "start", "interrupt", "workspace-review"] as const;
 
 const REQUEST_ID = /^[A-Za-z0-9_-]{1,80}$/;
 export const MAX_PROMPT_LENGTH = 32_000;
-export const MAX_MODEL_LENGTH = 160;
+export const MAX_MODEL_LENGTH = MAX_MODEL_ID_LENGTH;
 export const MAX_API_KEY_LENGTH = 512;
 export const MAX_SESSION_TITLE_LENGTH = 80;
 const MAX_ACCEPTED_REQUESTS = 100;
@@ -99,6 +104,14 @@ export interface ConnectDeepSeekRequest {
   readonly apiKey: string;
 }
 
+export interface ListModelsRequest {
+  readonly type: "list-models";
+  readonly requestId: string;
+  readonly provider: ModelListProvider;
+  readonly apiKey?: string;
+  readonly baseURL?: string;
+}
+
 export interface InterruptRequest {
   readonly type: "interrupt";
   readonly requestId: string;
@@ -125,6 +138,7 @@ export type MainToHost =
   | ArchiveSessionRequest
   | SaveProviderProfileRequest
   | ConnectDeepSeekRequest
+  | ListModelsRequest
   | StartRequest
   | InterruptRequest
   | ApprovalRespondRequest
@@ -203,6 +217,12 @@ export interface WorkspaceReviewMessage {
   readonly projectPath: string;
   readonly review: WorkspaceReviewData;
 }
+export interface ModelsListedMessage {
+  readonly type: "models-listed";
+  readonly requestId: string;
+  readonly provider: ModelListProvider;
+  readonly models: readonly string[];
+}
 export type WorkspaceReviewFile = { readonly path: string; readonly kind: "text"; readonly content: string } | { readonly path: string; readonly kind: "binary" | "too-large" | "unsafe" | "unavailable" };
 export type WorkspaceReviewData = { readonly kind: "not-git" } | { readonly kind: "git"; readonly staged: string; readonly unstaged: string; readonly untracked: readonly WorkspaceReviewFile[]; readonly truncated: boolean };
 export interface RuntimeConfigMessage {
@@ -267,6 +287,7 @@ export type HostToMain =
   | ProjectSelectedMessage
   | SessionsUpdatedMessage
   | ProviderProfileSavedMessage
+  | ModelsListedMessage
   | WorkspaceReviewMessage
   | RuntimeConfigMessage
   | StartedMessage
@@ -380,6 +401,22 @@ export function validateMainToHost(value: unknown): MainToHost | string {
       if (!/^[\x21-\x7e]+$/.test(apiKey)) return "请输入有效的 DeepSeek API Key。";
       return { type: "connect-deepseek", requestId: record.requestId, apiKey };
     }
+    case "list-models": {
+      if (!Object.keys(record).every((key) => ["type", "requestId", "provider", "apiKey", "baseURL"].includes(key))) return "模型列表请求包含未知字段。";
+      const { provider, apiKey, baseURL } = record;
+      if (!isModelListProvider(provider)) return "此 Provider 不支持获取模型列表。";
+      if (apiKey !== undefined && (typeof apiKey !== "string" || apiKey.length > 4_096 || !/^[\x21-\x7e]+$/.test(apiKey.trim()))) {
+        return "请输入有效的 API key。";
+      }
+      if (baseURL !== undefined && (provider !== "openai-compatible" || typeof baseURL !== "string" || baseURL.length > 2_048 || modelListEndpoint(baseURL) === undefined)) {
+        return "自定义 endpoint 仅用于 OpenAI compatible，且必须为有效的 HTTP 或 HTTPS 地址，不含凭证、查询参数或片段。";
+      }
+      return {
+        type: "list-models", requestId: record.requestId, provider,
+        ...(apiKey === undefined ? {} : { apiKey: apiKey.trim() }),
+        ...(baseURL === undefined ? {} : { baseURL: baseURL.trim() }),
+      };
+    }
     case "save-provider-profile":
       if (typeof record.provider !== "string" || !/^[a-z0-9-]{1,80}$/.test(record.provider)) return "provider is invalid.";
       if (typeof record.model !== "string" || record.model.trim().length === 0 || record.model.length > MAX_MODEL_LENGTH) return `model must be 1-${MAX_MODEL_LENGTH} non-empty characters.`;
@@ -475,6 +512,9 @@ export function isHostToMain(value: unknown): value is HostToMain {
       const profile = record.profile as Record<string, unknown> | null;
       return isRequestId(record.requestId) && typeof profile === "object" && profile !== null && typeof profile.provider === "string" && typeof profile.model === "string" && profile.configured === true && (profile.recovered === undefined || profile.recovered === true) && !("apiKey" in profile) && !("encryptedApiKey" in profile);
     }
+    case "models-listed":
+      return Object.keys(record).every((key) => ["type", "requestId", "provider", "models"].includes(key)) &&
+        isRequestId(record.requestId) && isModelListProvider(record.provider) && isModelList(record.models);
     case "workspace-review":
       return isRequestId(record.requestId) && typeof record.projectPath === "string" && isWorkspaceReview(record.review);
     case "runtime-config":
@@ -505,6 +545,20 @@ export function isHostToMain(value: unknown): value is HostToMain {
     default:
       return false;
   }
+}
+
+function isModelList(value: unknown): value is readonly string[] {
+  if (!Array.isArray(value)) return false;
+  let previous = "";
+  let bytes = 1;
+  const encoder = new TextEncoder();
+  for (const id of value) {
+    if (typeof id !== "string" || id <= previous || normalizeModelId(id) !== id) return false;
+    bytes += encoder.encode(JSON.stringify(id)).length + 1;
+    if (bytes > MAX_MODEL_LIST_BYTES) return false;
+    previous = id;
+  }
+  return true;
 }
 
 function isWorkspaceReview(value: unknown): boolean {

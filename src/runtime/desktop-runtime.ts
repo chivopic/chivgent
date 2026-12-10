@@ -42,6 +42,13 @@ export async function resolveDesktopProvider(config: DesktopProviderOptions) {
   if (model === undefined || model.length === 0) {
     throw new DesktopProviderNotConfigured(`需要为 ${provider} 配置模型名称。`);
   }
+  return { ...await resolveDesktopProviderConnection({ ...config, provider }), model };
+}
+
+export async function resolveDesktopProviderConnection(config: Omit<DesktopProviderOptions, "model">, apiKey?: string) {
+  const environment = config.environment ?? process.env;
+  const provider = config.provider ?? environment.CHIVGENT_PROVIDER ?? "openai";
+  const definition = defaultProviderRegistry.get(provider);
   const baseURL = first(environment, definition.baseUrlEnvKeys) ?? config.baseURL ?? definition.defaultBaseURL;
   if (definition.requiresBaseURL && baseURL === undefined) {
     throw new DesktopProviderNotConfigured(`${definition.baseUrlEnvKeys.join(" 或 ")} 需要配置。`);
@@ -55,6 +62,7 @@ export async function resolveDesktopProvider(config: DesktopProviderOptions) {
     delete credentialEnvironment.OPENAI_API_KEY;
   }
   const credential = await new CredentialResolver([
+    new RuntimeCredentialSource(apiKey),
     new RuntimeCredentialSource(provider === "deepseek" ? config.importedDeepSeekKey : undefined),
     new EnvCredentialSource(credentialEnvironment),
     new FileCredentialSource(config.authFile ?? defaultAuthFile(environment)),
@@ -63,7 +71,7 @@ export async function resolveDesktopProvider(config: DesktopProviderOptions) {
   if (credential === undefined) {
     throw new DesktopProviderNotConfigured(`尚未配置 ${provider} API key。请设置 ${definition.envKeys.join(" 或 ")}，或在 CLI 的 auth.json 中配置。`);
   }
-  return { provider, definition, credential, model, baseURL };
+  return { provider, definition, credential, baseURL };
 }
 
 export async function createDesktopSession(config: DesktopRuntimeConfig) {

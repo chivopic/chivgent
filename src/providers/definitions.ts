@@ -1,7 +1,7 @@
 import type { LLMClient } from "../llm.js";
 import { OpenAIClient } from "./openai.js";
 import { OpenAICompatibleChatClient } from "./openai-compatible-chat.js";
-import { DeepSeekChatClient } from "./deepseek.js";
+import { DEEPSEEK_BASE_URL, DeepSeekChatClient } from "./deepseek.js";
 
 export interface ProviderClientConfig {
   readonly apiKey: string;
@@ -76,6 +76,7 @@ export const BUILTIN_PROVIDERS: readonly ProviderDefinition[] = [
     defaultModel: "gpt-5.6",
     suggestedModels: ["gpt-5.6", "gpt-5.4", "gpt-5.4-mini", "gpt-4.1", "o3"],
     baseUrlEnvKeys: [],
+    defaultBaseURL: "https://api.openai.com/v1",
     requiresModel: false,
     requiresBaseURL: false,
     createClient: ({ apiKey, model }) => new OpenAIClient({ apiKey, model }),
@@ -88,6 +89,7 @@ export const BUILTIN_PROVIDERS: readonly ProviderDefinition[] = [
     defaultModel: "deepseek-flash",
     suggestedModels: ["deepseek-flash", "deepseek-chat", "deepseek-reasoner"],
     baseUrlEnvKeys: [],
+    defaultBaseURL: DEEPSEEK_BASE_URL,
     requiresModel: false,
     requiresBaseURL: false,
     createClient: ({ apiKey, model, baseURL }) =>
