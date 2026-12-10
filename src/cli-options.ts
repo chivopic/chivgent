@@ -18,15 +18,15 @@ import { parseBackendURL } from "./websearch/backend.js";
 /** A Provider id known to the registry. */
 export type Provider = string;
 
-export const DEFAULT_MAX_TURNS = 8;
+export const DEFAULT_MAX_TURNS = 20;
 /**
- * Editing costs turns that reading does not: the model reads, edits, then
- * re-reads to confirm. Eight turns runs out mid-change, so enabling writes or
- * a shell raises the default unless --max-turns says otherwise.
+ * Interactive, write, shell, and permission-mode sessions chain discovery,
+ * edits, and verification across more steps than a read-only question, so
+ * they use a higher default budget unless --max-turns says otherwise.
  */
-export const DEFAULT_WRITE_MAX_TURNS = 16;
+export const DEFAULT_WRITE_MAX_TURNS = 40;
 const MIN_CONTEXT_WINDOW = 1_000;
-const MAX_MAX_TURNS = 100;
+const MAX_MAX_TURNS = 200;
 
 /**
  * Provider-specific variables are declared by each Provider definition rather
@@ -42,6 +42,8 @@ export interface CliOptions {
   readonly model?: string;
   readonly baseURL?: string;
   readonly maxTurns: number;
+  /** The user supplied --max-turns, so runtime policy promotion must keep it. */
+  readonly explicitMaxTurns?: boolean;
   readonly stream: boolean;
   readonly quiet: boolean;
   /** Write the run as JSON lines instead of rendering it for a terminal. */
@@ -282,6 +284,7 @@ export function parseCliArgs(
       (allowWrites || allowShell || permissionMode !== undefined) && !maxTurnsExplicit
         ? DEFAULT_WRITE_MAX_TURNS
         : maxTurns,
+    ...(maxTurnsExplicit ? { explicitMaxTurns: true } : {}),
     stream,
     quiet,
     json,
@@ -335,7 +338,7 @@ Options:
   --provider NAME  ${registry.ids().join(", ")} (default: openai)
   --model MODEL    Provider model override
   --api-key KEY    API key for this run; prefer an environment variable
-  --max-turns N    Tool-calling turn limit (default: ${DEFAULT_MAX_TURNS}, ${DEFAULT_WRITE_MAX_TURNS} with --allow-writes or --allow-shell)
+  --max-turns N    Tool-calling turn limit (default: ${DEFAULT_MAX_TURNS}, ${DEFAULT_WRITE_MAX_TURNS} with interactive/write/shell modes)
   --no-stream      Wait for the full answer instead of streaming tokens
   --tui            Explicitly request the rich interface (default in local TTY sessions)
   --simple         Use the simple append-only interface
@@ -427,6 +430,21 @@ function parseContextWindow(value: string): number {
     );
   }
   return parsed;
+}
+
+/** Resolves the turn limit once process-local permission policies are known. */
+export function resolveEffectiveMaxTurns(
+  options: Pick<CliOptions, "maxTurns" | "explicitMaxTurns" | "allowWrites" | "allowShell" | "permissionMode">,
+  effectivePermissionMode?: PermissionMode,
+): number {
+  if (options.explicitMaxTurns === true) return options.maxTurns;
+  if (
+    options.maxTurns === DEFAULT_MAX_TURNS &&
+    (options.allowWrites || options.allowShell || options.permissionMode !== undefined || effectivePermissionMode !== undefined)
+  ) {
+    return DEFAULT_WRITE_MAX_TURNS;
+  }
+  return options.maxTurns;
 }
 
 function parseMaxTurns(value: string): number {

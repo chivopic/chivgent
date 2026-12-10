@@ -3,6 +3,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { DEFAULT_MAX_TURNS, DEFAULT_WRITE_MAX_TURNS } from "@chivgent/cli-options.ts";
 import { createDesktopSession } from "@chivgent/runtime/desktop-runtime.ts";
 import type { LLMRequest } from "@chivgent/llm.ts";
 import { HostService, type HostServiceOptions } from "../src/host/service.js";
@@ -535,6 +536,33 @@ describe("desktop real runtime", () => {
     expect(messages.at(-1)).toMatchObject({ type: "started", requestId: "prompt-0", replayed: true });
     expect(messages.length).toBe(beforeReplay + 1);
     await service.shutdown();
+  });
+
+  it("gives desktop sessions the higher turn budget in read-only and policy modes instead of hardcoding 8", async () => {
+    const root = temporaryProject();
+    const runMaxTurns = async (permissionMode?: "read-only" | "ask-first" | "workspace"): Promise<number | undefined> => {
+      const { session } = await createDesktopSession({
+        cwd: root,
+        provider: "openai-compatible",
+        model: "fixture",
+        ...(permissionMode === undefined ? {} : { permissionMode }),
+        environment: { CHIVGENT_PROVIDER: "openai-compatible", OPENAI_API_KEY: "fixture-key", OPENAI_BASE_URL: "http://127.0.0.1:1/v1" },
+        authFile: join(root, "absent-auth.json"),
+        createClient: () => ({ async complete() {
+          return { message: { role: "assistant" as const, content: "ok", toolCalls: [] } };
+        } }),
+      });
+      let seen: number | undefined;
+      session.subscribe((event) => {
+        if (event.type === "agent_start") seen = event.maxTurns;
+      });
+      await session.prompt("hello");
+      return seen;
+    };
+
+    expect(await runMaxTurns("read-only")).toBe(DEFAULT_MAX_TURNS);
+    expect(await runMaxTurns("ask-first")).toBe(DEFAULT_WRITE_MAX_TURNS);
+    expect(await runMaxTurns("workspace")).toBe(DEFAULT_WRITE_MAX_TURNS);
   });
 
 });

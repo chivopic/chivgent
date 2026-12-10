@@ -1,4 +1,4 @@
-import type { CliOptions } from "../cli-options.js";
+import { DEFAULT_MAX_TURNS, type CliOptions } from "../cli-options.js";
 import { DEFAULT_CONTEXT_WINDOW, type AppliedCompaction } from "../context/context-manager.js";
 import { createLocalSession } from "../cli-runtime.js";
 import { CredentialResolver } from "../auth/credentials.js";
@@ -71,7 +71,7 @@ export async function createDesktopSession(config: DesktopRuntimeConfig) {
     : config.createClient({ apiKey: credential.apiKey, model, ...(baseURL === undefined ? {} : { baseURL }) }));
   const options = {
     provider, model, ...(baseURL === undefined ? {} : { baseURL }),
-    maxTurns: 8, stream: true, quiet: true, json: false, session: false,
+    maxTurns: DEFAULT_MAX_TURNS, stream: true, quiet: true, json: false, session: false,
     continueSession: false, listSessions: false, allowWrites: false, allowShell: false,
     approveAllShell: false, shellBackend: "auto", shellNetwork: false, tui: false, simple: false,
     extensions: false, listExtensions: false, forgetTrust: false, serve: false,
