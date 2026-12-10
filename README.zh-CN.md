@@ -52,23 +52,23 @@ chivgent --continue                                              # 恢复当前�
 | 兼容端点 | `openai-compatible` | `OPENAI_API_KEY` + `OPENAI_BASE_URL` | `OPENAI_MODEL` |
 | OpenRouter / Groq / xAI / Moonshot | `openrouter` \| `groq` \| `xai` \| `moonshot` | `<NAME>_API_KEY` | `<NAME>_MODEL` |
 
-`--model` 覆盖模型变量；Key 顺序：`--api-key` → 环境变量 → `~/.chivgent/auth.json`。详见[兼容端点](docs/architecture.md#openai-compatible-providers)与[订阅登录](docs/subscription-oauth.md)。
+`--model` 覆盖模型变量；Key 顺序：`--api-key` → 环境变量 → `~/.chivgent/auth.json`。会话内用 `/login`、`/logout` 管理 API Key 与订阅凭证（支持 TUI 掩码输入与凭证来源显示），用 `/model` 打开可搜索的跨供应商模型选择器（或 `/model provider/model`）。详见[兼容端点](docs/architecture.md#openai-compatible-providers)与[订阅登录](docs/subscription-oauth.md)。
 
 **网页搜索：** 已登录 DeepSeek 官方模型时自动启用（`--no-web-search` 关闭）；也可通过 `--web-search <url>`（`CHIVGENT_WEB_SEARCH_TOKEN`）接入 SearXNG。详见[网页搜索](docs/web-search.md)。
 
 ## 会话
 
-本地交互终端默认使用 rich TUI（`Shift+Tab` 循环 Plan → Auto mode → Ask for me；`--simple` 为追加式输出）。会话保存在 `~/.chivgent/sessions`，支持 `--continue`、`/resume`、`/compact`、`/status`、`/help`。详见[TUI](docs/tui.md)与[上下文管理](docs/architecture.md#context-management)。
+本地交互终端默认使用 rich TUI：支持长行自动换行与 Markdown/表格渲染、运行期底部圆角状态框、`Shift+Tab` 循环（Plan → Auto mode → Ask for me）、斜杠命令参数补全（`/model`、`/login`、`/logout`、`/status`、`/diff`、`/resume`、`/compact`），也可用 `--simple` 切回追加式输出。默认轮次预算为 20 轮（启用写入或权限模式为 40 轮，`--max-turns` 最高 200），达上限时自动做一次无工具收尾总结。会话保存在 `~/.chivgent/sessions`（`--continue`、`/resume`、`/compact`、`/status`、`/help`）。详见[TUI](docs/tui.md)与[上下文管理](docs/architecture.md#context-management)。
 
 ## 桌面版（开发中）
 
-Electron 桌面应用（`npm run desktop:dev`）复用同一本地 Agent，提供项目对话、流式输出和文件权限模式（默认只读，可选 `ask-first` 或 `workspace`；暂未启用 Shell，需配置 API Key）。详见[桌面行为与限制](docs/desktop-architecture.md)。
+Electron 桌面应用（`npm run desktop:dev`）复用同一本地 Agent，提供按项目多会话导航（独立草稿与持久化）、流式 Markdown 与 Git diff 视图、文件权限模式（默认只读，可选 `ask-first` 或 `workspace`；暂未启用 Shell，需配置 API Key）、单实例锁与后台通知。详见[桌面行为与限制](docs/desktop-architecture.md)。
 
 ![chivgent 桌面版开发预览](product-media/desktop/01-workspace.png)
 
 ## 文档与开发
 
-- [架构](docs/architecture.md) · [Shell 安全](docs/shell-sandbox.md) · [网页搜索](docs/web-search.md) · [订阅登录](docs/subscription-oauth.md)
+- [1.2.0 发布说明](docs/release-1.2.0.md) · [架构](docs/architecture.md) · [Shell 安全](docs/shell-sandbox.md) · [网页搜索](docs/web-search.md) · [订阅登录](docs/subscription-oauth.md)
 - [TUI](docs/tui.md) · [桌面版](docs/desktop-architecture.md) · [Evals](docs/evals.md) · [扩展与远程会话](docs/extensions-and-remote.md)
 
 ```bash
