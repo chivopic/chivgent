@@ -38,7 +38,7 @@ npm run demo:tui
 | question 输入 `/cancel` 或 Esc | 取消当前问题并将明确的取消结果交还给 Agent；Ctrl+C 取消整个运行 |
 | Ctrl+O | 在默认编辑器中插入换行；Enter 发送整段草稿 |
 | 多行粘贴 | 作为一段完整问题插入，可继续编辑后发送 |
-| 输入 `/` | 在当前输入行下方显示命令菜单；继续在 `/` 后输入以筛选 |
+| 输入 `/` | 在当前输入行下方显示命令菜单；继续输入命令名或空格后的参数（如 `/login `、`/model `、`/logout `、`/permissions `）进行筛选 |
 | 命令菜单中 ↑↓ | 遍历全部匹配命令，当前选中项保持可见 |
 | 命令菜单中 Tab / Enter | 将选中项补全到草稿，再按 Enter 提交；完整输入的命令仍可直接执行 |
 | 命令菜单中 Esc | 关闭菜单，保留草稿 |
@@ -48,13 +48,11 @@ npm run demo:tui
 | Ctrl+C（空闲） | 清除当前草稿并回到输入框；空草稿时 Ctrl+D 退出会话，退出码 0 |
 | Ctrl+A / Ctrl+E | 移动到行首 / 行尾 |
 | Ctrl+D（空行）、`/exit` | 以退出码 0 离开会话 |
-| `/status` | 会话状态、工作目录、轮次、消息数、Token 统计与权限模式（兼容 `/session`） |
+| `/status` | 会话状态、当前供应商/模型、脱敏凭证来源、工作目录、轮次、消息数、Token 统计与权限模式（兼容 `/session`） |
 | `/diff` | 经单次确认后交互式审查工作区 Git 改动；`/diff patch` 查阅最后一次应用补丁 |
-| `/provider` | 打开供应商交互选择器；选中后若缺 Key，直接进入隐藏输入 |
-| `/provider deepseek` | 在当前会话切换到 DeepSeek，保留对话历史 |
-| `/model MODEL` | 切换当前供应商的模型 |
-| `/endpoint URL` | 为 OpenAI 兼容供应商设置 API 地址 |
-| `/login`、`/login deepseek` | `/login` 打开连接设置；`/login deepseek` 直接输入该供应商的 API Key；`/login logout` 登出订阅 |
+| `/model`、`/model PROVIDER/MODEL` | 打开可搜索的模型与供应商选择器，或直接切换当前模型 / 跨供应商模型（兼容 `/provider`、`/endpoint`） |
+| `/login`、`/login PROVIDER` | 管理 API Key 与订阅登录：展示各供应商凭证状态，支持新增、替换、OAuth 登录或清除；已有可用模型时不乱切当前活跃供应商，rich TUI 使用内联掩码输入框（支持 Esc 取消） |
+| `/logout`、`/logout PROVIDER` | 移除本地 `auth.json` 中保存的 API Key 或登出/吊销订阅凭证（兼容 `/login logout`） |
 | `/permissions` | 查看或更改权限模式（`ask-first` / `workspace` / `unrestricted` / `plan`） |
 | `/help` | 命令与快捷键帮助 |
 | `/clear` | 清空模型会话内容，保留终端滚动历史 |
@@ -69,11 +67,9 @@ npm run demo:tui
 `--simple` 使用单行输入：输入批次中的首个换行提交问题，后续内容被丢弃。请等待提示符重新出现再发送下一条。
 模型请求结构化选择时，rich TUI 暂停 composer 并临时接管键盘；回答后恢复 composer。选项按终端列宽裁剪显示。单选输入一个编号，多选输入以逗号分隔的编号；支持自由文本的问题可直接输入文字，带选项的问题用 `text:内容` 提交自定义答案。问题期间 `/cancel` 或 TUI 的 Esc 只取消该问题，Ctrl+C 取消运行。Headless 和 remote 目前没有答题通道，会得到明确的 unavailable 结果；Desktop 暂不注册该工具。
 
-切换供应商不会清空当前对话。新供应商没有默认模型时，用 `/model MODEL` 设置；
-自定义 OpenAI 兼容端点还需 `/endpoint URL`。TUI 在选择缺 Key 的供应商后会立即询问 Key，
-可先保存 Key，再补模型和地址；已有 Key 则跳过。
+切换模型或供应商不会清空当前对话，就绪后会更新 `~/.chivgent/model-setup.json`。通过 `/model` 可直接跨供应商选择模型（如 `/model deepseek/deepseek-chat`），也可在选择器中配置自定义模型或 `openai-compatible` 端点（兼容 `/provider` 与 `/endpoint URL`）。TUI 切换到缺 Key 的供应商时会立即引导输入 Key 或选择订阅登录；已有凭证则跳过。
 `--api-key` 只用于启动时选择的供应商，不会误用到之后切换的供应商。
-Key 写入用户的 `auth.json`，不同供应商各用自己的条目。
+Key 写入用户的 `auth.json`，不同供应商各用自己的条目；若环境变量设置了更高优先级的 Key，`/login` 保存时会明确提示优先级覆盖。调用返回 401/403 鉴权错误时，会提示当前凭证来源与 `/login` / `/logout` 修复命令。
 从 OpenAI 在会话内切换到自定义兼容端点时，也不会把 `OPENAI_API_KEY` 当作新端点的 Key；
 切换到该端点时会单独询问它的 Key。
 

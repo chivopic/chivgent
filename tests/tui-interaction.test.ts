@@ -50,7 +50,7 @@ it("shows the geometric CHIVGENT wordmark on wide terminals without session id, 
   expect(lines[0]).toContain("╔═╗");
   expect(lines[2]).toContain("vtest");
   expect(lines[3]).toBe("  ◆ /project");
-  expect(lines[4]).toContain("Set up a Provider with /provider");
+  expect(lines[4]).toContain("Connect a model with /login");
   expect(banner).not.toContain("╭");
   expect(banner).not.toContain("openai");
   expect(banner).not.toContain("gpt-test");
@@ -69,8 +69,8 @@ it("keeps one setup hint and falls back cleanly on narrow terminals", () => {
     welcome({ ...base, signedOut: false, setupIssue: "model" }),
     welcome({ ...base, signedOut: false, setupIssue: "base-url" }),
   ];
-  expect(banners[0]).toContain("Set up a Provider with /provider");
-  expect(banners[1]).toContain("Set a model with /model MODEL");
+  expect(banners[0]).toContain("Connect a model with /login");
+  expect(banners[1]).toContain("Set a model with /model");
   expect(banners[2]).toContain("Set the API URL with /endpoint URL");
   for (const banner of banners) {
     expect(banner.split("\n").filter(Boolean)).toHaveLength(5);
@@ -319,8 +319,9 @@ describe("TUI REPL", () => {
     });
     try {
       input.write("/");
-      await vi.waitFor(() => expect(screen).toContain("/provider"));
-      expect(screen).toContain("/model");
+      await vi.waitFor(() => expect(screen).toContain("/model"));
+      expect(screen).toContain("/login");
+      expect(screen).toContain("/logout");
       // /inspect is below the menu's initial 16-row viewport. Arrow through
       // the suggestions to prove it remains reachable without choosing it.
       input.write("\x1b[B".repeat(BUILT_IN_COMMANDS.length));

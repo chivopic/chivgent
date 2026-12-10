@@ -334,6 +334,7 @@ export async function main(argv: readonly string[]): Promise<number> {
     }
     signedOutMessage = providerControl.ready() ? undefined : llm.guidance;
   }
+  await providerControl?.refreshAuthSummary();
   const modelSelection = () => ({
     provider: providerControl?.provider ?? options.provider,
     model: providerControl === undefined ? options.model : providerControl.model,

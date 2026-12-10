@@ -5,7 +5,9 @@ import { displayWidth, terminalText } from "./tui/text.js";
 import { terminalColorEnabled } from "./tui/selection.js";
 import { PatchReviewController } from "./tui/review.js";
 import { ProviderPickerController, providerPickerLabel } from "./tui/provider-picker.js";
-import type { SlashSuggestion } from "./tui/slash.js";
+import { ModelPickerController, type ModelPickerItem, type ModelPickerResult } from "./tui/model-picker.js";
+import { SecretInputController, type SecretInputOutcome } from "./tui/secret-input.js";
+import type { SlashArgumentProviders, SlashSuggestion } from "./tui/slash.js";
 import { createInterface, type Interface } from "node:readline";
 import type { AgentSession } from "./session.js";
 import type { OutputStream } from "./render.js";
@@ -80,8 +82,9 @@ export type SlashCommandOutcome =
   | "handled"
   | "exit"
   | "not-a-command"
-  /** The REPL runs the sign-in flow, which needs to read from the terminal. */
+  /** The REPL runs the sign-in or sign-out flow, which needs to read from the terminal. */
   | { readonly kind: "login"; readonly providerArgument: string }
+  | { readonly kind: "logout"; readonly providerArgument: string }
   | { readonly kind: "provider"; readonly argument: string }
   | { readonly kind: "model"; readonly argument: string }
   | { readonly kind: "endpoint"; readonly argument: string }
@@ -131,14 +134,40 @@ export interface ProviderSelection {
   readonly message: string;
 }
 
+export interface ProviderCredentialStatus {
+  readonly provider: string;
+  readonly source: "startup" | "env" | "file" | "oauth" | "unknown" | "none";
+  readonly detail?: string;
+  readonly hasStoredApiKey: boolean;
+  readonly hasStoredOAuth: boolean;
+  readonly envOverride?: string;
+  readonly startupOverride: boolean;
+  readonly supportsOAuth: boolean;
+}
+
+export interface CredentialSubmitResult {
+  readonly error?: string;
+  readonly warning?: string;
+}
+
+export interface ModelCatalogEntry {
+  readonly id: string;
+  readonly provider: string;
+  readonly model: string;
+  readonly custom?: boolean;
+}
+
 export interface ProviderControl {
   readonly provider: string;
   readonly model?: string;
+  readonly authSummary?: string;
   readonly missingSetup?: readonly ("model" | "endpoint")[];
   describe(): string;
   unavailableMessage?(): string;
   providerIds(): readonly string[];
+  modelCatalog?(): readonly ModelCatalogEntry[];
   select(argument: string, mode?: "switch" | "setup"): Promise<ProviderSelection>;
+  selectModel?(spec: string, mode?: "switch" | "setup"): Promise<ProviderSelection>;
   changeModel(model: string, mode?: "switch" | "setup"): Promise<ProviderSelection>;
   changeEndpoint(url: string, mode?: "switch" | "setup"): Promise<ProviderSelection>;
 }
@@ -146,14 +175,23 @@ export interface ProviderControl {
 export interface SignIn {
   readonly provider: string;
   readonly authFile: string;
+  readonly authSummary?: string;
   /** Live check: /login can make this true part-way through a session. */
   ready(): boolean;
   /** Checks credentials even if the current model or endpoint is still incomplete. */
   needsApiKey?(): Promise<boolean>;
+  credentialStatus?(providerId?: string): Promise<ProviderCredentialStatus>;
   /** Saves the key and puts it to use, or returns why it could not. */
   submit(apiKey: string): Promise<string | undefined>;
+  submitForProvider?(providerId: string, apiKey: string): Promise<CredentialSubmitResult>;
   oauth?(provider: "openai" | "xai", signal?: AbortSignal): Promise<string | undefined>;
+  oauthForProvider?(
+    provider: "openai" | "xai",
+    signal?: AbortSignal,
+    options?: { readonly activate?: boolean },
+  ): Promise<string | undefined>;
   signOut?(): Promise<string | undefined>;
+  clearCredentials?(providerId: string, scope?: "all" | "api-key" | "oauth"): Promise<string>;
   unavailableMessage?(): string;
 }
 
@@ -167,10 +205,9 @@ export const BUILT_IN_COMMANDS = [
   "clear",
   "compact",
   "permissions",
-  "provider",
   "model",
-  "endpoint",
   "login",
+  "logout",
   "exit",
 ] as const;
 
@@ -179,7 +216,8 @@ export const LEGACY_COMMAND_ALIASES = [
   "plan",
   "tools",
   "quit",
-  "logout",
+  "provider",
+  "endpoint",
 ] as const;
 
 export const BUILT_IN_DESCRIPTIONS: Readonly<Record<string, string>> = {
@@ -192,16 +230,15 @@ export const BUILT_IN_DESCRIPTIONS: Readonly<Record<string, string>> = {
   clear: "clear transcript in current session",
   compact: "summarise older history for the model",
   permissions: "inspect or change permission policy",
-  provider: "choose a Provider",
-  model: "show or change current model",
-  endpoint: "set URL for OpenAI-compatible Provider",
-  login: "store API key or sign in with subscription",
+  model: "choose or switch provider and model",
+  login: "add, replace, or inspect API key / subscription",
+  logout: "remove saved API key or sign out of subscription",
   exit: "leave chivgent",
 };
 
 const HELP = `Commands:
   /help      Show this help
-  /status    Show live session, model, permissions, plan state, and usage (alias: /session)
+  /status    Show live session, model, auth source, permissions, plan state, and usage (alias: /session)
   /compact   Summarise older history for the model; keeps the full transcript
   /permissions [ask-first|workspace|unrestricted|plan]  Inspect or change this process's policy
   /new [title]    Save this session and start a fresh session
@@ -209,10 +246,9 @@ const HELP = `Commands:
   /rename TITLE  Set the current session title
   /diff [--staged|patch]  Review workspace Git changes (or latest patch)
   /clear     Start a new transcript in the same session
-  /provider  Choose a Provider (↑↓ and Enter in the TUI)
-  /model     Show or change the current model: /model MODEL
-  /endpoint  Set the URL for an OpenAI-compatible Provider
-  /login     Store API key or sign in with subscription (/login logout to sign out)
+  /model [PROVIDER/MODEL]  Choose or switch provider and model (aliases: /provider, /endpoint)
+  /login [PROVIDER]        Manage API keys or subscription sign-in
+  /logout [PROVIDER]       Remove saved API key or sign out of subscription
   /exit      Leave chivgent
 
 Anything else is sent to the model. Ctrl+C stops a running answer.
@@ -381,7 +417,10 @@ export function handleSlashCommand(
         return "handled";
       }
       if (trimmed === "/model") {
-        context.write(`Current model: ${context.providers.model ?? "not set"}. Use /model MODEL to change it.\n`);
+        if (context.interactivePicker === true) {
+          return { kind: "model", argument: "" };
+        }
+        context.write(`Current model: ${context.providers.provider} / ${context.providers.model ?? "not set"}. Use /model MODEL or /model PROVIDER/MODEL to change it.\n`);
         return "handled";
       }
       return { kind: "model", argument: trimmed.slice("/model".length).trim() };
@@ -399,12 +438,13 @@ export function handleSlashCommand(
 
     case "/login": {
       const argument = trimmed.slice("/login".length).trim();
-      if (argument === "logout" || argument === "--logout") {
-        if (context.signIn?.signOut === undefined) {
-          context.write("OAuth sign-out is unavailable in this session.\n");
+      if (argument === "logout" || argument === "--logout" || /^logout\s+/i.test(argument)) {
+        if (context.signIn?.clearCredentials === undefined && context.signIn?.signOut === undefined) {
+          context.write("Credential sign-out is unavailable in this session.\n");
           return "handled";
         }
-        return { kind: "login", providerArgument: "__logout__" };
+        const rest = /^logout\s+/i.test(argument) ? argument.replace(/^logout\s+/i, "").trim() : "";
+        return { kind: "logout", providerArgument: rest };
       }
       if (context.signIn === undefined) {
         context.write(
@@ -415,12 +455,14 @@ export function handleSlashCommand(
       return { kind: "login", providerArgument: argument };
     }
 
-    case "/logout":
-      if (context.signIn?.signOut === undefined) {
-        context.write("OAuth sign-out is unavailable in this session.\n");
+    case "/logout": {
+      if (context.signIn?.clearCredentials === undefined && context.signIn?.signOut === undefined) {
+        context.write("Credential sign-out is unavailable in this session.\n");
         return "handled";
       }
-      return { kind: "login", providerArgument: "__logout__" };
+      const argument = trimmed.slice("/logout".length).trim();
+      return { kind: "logout", providerArgument: argument };
+    }
 
     case "/exit":
     case "/quit":
@@ -467,9 +509,11 @@ function describeStatus(context: SlashCommandContext): string {
   try { contextEstimate = `approximately ${new HeuristicTokenEstimator().estimateMessages(context.session.messages)} tokens (transcript only; excludes system prompt and tool schemas)`; }
   catch { /* inaccessible estimates are reported explicitly */ }
   const sessionFile = context.sessionFileForSession?.(context.session) ?? context.sessionFile;
+  const authSummary = context.providers?.authSummary ?? context.signIn?.authSummary;
   const lines = [
     `provider:  ${context.providers?.provider ?? context.providerName ?? "unavailable"}`,
     `model:     ${context.providers === undefined ? context.modelName ?? "unavailable" : context.providers.model ?? "unavailable"}`,
+    ...(authSummary === undefined ? [] : [`auth:      ${authSummary}`]),
     `workspace: ${context.session.cwd}`,
     `id:        ${context.session.id}${context.session.title ? ` · ${context.session.title}` : ""}`,
     `prompts:   ${context.session.turns}`,
@@ -571,12 +615,93 @@ async function readSetupChoice(
   return ids.find((id) => id.toLowerCase() === choice.toLowerCase());
 }
 
+function formatStatusBadge(status: ProviderCredentialStatus | undefined): string | undefined {
+  if (status === undefined) return undefined;
+  switch (status.source) {
+    case "startup": return "--api-key";
+    case "env": return `env (${status.detail ?? "ENV"})`;
+    case "file": return status.detail ? `auth.json (${status.detail})` : "auth.json";
+    case "oauth": return "OAuth";
+    case "unknown": return "auth.json error";
+    case "none": return "not configured";
+  }
+}
+
+function isAuthenticationError(error: unknown, message: string): boolean {
+  const status = typeof error === "object" && error !== null && "status" in error
+    ? (error as { status?: unknown }).status
+    : undefined;
+  if (status === 401 || status === 403) return true;
+  return /\b(401|403)\b|invalid[_\s-]?api[_\s-]?key|incorrect api key|authentication\s+fail|unauthorized/i.test(message);
+}
+
+async function writeAuthRecoveryHint(
+  write: (text: string) => void,
+  signIn: SignIn,
+  provider: string,
+): Promise<void> {
+  let status: ProviderCredentialStatus | undefined;
+  try {
+    status = await signIn.credentialStatus?.(provider);
+  } catch {
+    status = undefined;
+  }
+  if (status?.source === "env") {
+    const envName = status.detail ?? "environment variable";
+    write(`Authentication failed using env (${envName}). Update ${envName} in your shell, or unset it and run /login ${provider}.\n`);
+    return;
+  }
+  if (status?.source === "startup") {
+    write(`Authentication failed using --api-key. Run /login ${provider} to save a replacement key.\n`);
+    return;
+  }
+  const badge = formatStatusBadge(status);
+  const origin = badge && badge !== "not configured" ? ` (${badge})` : "";
+  write(`Authentication failed for ${provider}${origin}. Run /login ${provider} to update credentials, or /logout ${provider} to remove saved credentials.\n`);
+}
+
+async function submitApiKey(
+  write: (text: string) => void,
+  signIn: SignIn,
+  targetProvider: string,
+  key: string,
+  activeProvider: string,
+  activeModel?: string,
+): Promise<boolean> {
+  let result: CredentialSubmitResult;
+  if (signIn.submitForProvider !== undefined) {
+    result = await signIn.submitForProvider(targetProvider, key);
+  } else {
+    const error = await signIn.submit(key);
+    result = error === undefined ? {} : { error };
+  }
+  if (result.error !== undefined) {
+    write(`${result.error}\n`);
+    return false;
+  }
+  if (result.warning !== undefined) {
+    write(`${result.warning}\n`);
+  }
+  if (targetProvider !== activeProvider && signIn.submitForProvider !== undefined) {
+    const active = activeModel ? `${activeProvider} / ${activeModel}` : activeProvider;
+    write(`Stored the key for ${targetProvider}. Active model unchanged (${active}). Use /model to switch.\n`);
+    return true;
+  }
+  write(signIn.ready()
+    ? `Stored the key for ${targetProvider}. Ready for your next prompt.\n`
+    : `Stored the key for ${targetProvider}. ${signIn.unavailableMessage?.() ?? "Finish Provider setup before sending a prompt."}\n`);
+  return true;
+}
+
 async function runSignIn(
   readline: Interface,
   readNextLine: () => Promise<string | undefined>,
   write: (text: string) => void,
   signIn: SignIn,
-): Promise<void> {
+  targetProvider: string = signIn.provider,
+  activeProvider: string = signIn.provider,
+  activeModel?: string,
+): Promise<boolean> {
   // The key is read from the same line source the loop uses. readline's
   // question() competes with the loop's own iterator for input, so the answer
   // would be swallowed or never arrive.
@@ -586,7 +711,7 @@ async function runSignIn(
   let answer: string | undefined;
   try {
     answer = await withoutEcho(readline, () => {
-      write(`API key for ${signIn.provider} (hidden, saved locally; Enter skips): `);
+      write(`API key for ${targetProvider} (hidden, saved locally; Enter skips): `);
       return readNextLine();
     });
   } finally {
@@ -594,23 +719,16 @@ async function runSignIn(
   }
   write("\n");
   if (answer === undefined) {
-    return;
+    return false;
   }
 
   const key = answer.trim();
   if (key.length === 0) {
     write("Nothing entered; no key was stored.\n");
-    return;
+    return false;
   }
 
-  const failure = await signIn.submit(key);
-  if (failure !== undefined) {
-    write(`${failure}\n`);
-    return;
-  }
-  write(signIn.ready()
-    ? `Stored the key for ${signIn.provider}. Ready for your next prompt.\n`
-    : `Stored the key for ${signIn.provider}. ${signIn.unavailableMessage?.() ?? "Finish Provider setup before sending a prompt."}\n`);
+  return submitApiKey(write, signIn, targetProvider, key, activeProvider, activeModel);
 }
 
 /**
@@ -630,7 +748,7 @@ export async function runRepl(options: ReplOptions): Promise<number> {
     prompt: REPL_PROMPT,
   });
 
-  const menuPriority = ["status", "diff", "provider", "model", "new", "resume", "help"];
+  const menuPriority = ["status", "diff", "model", "login", "logout", "new", "resume", "help"];
   const commands: readonly SlashSuggestion[] = [...BUILT_IN_COMMANDS, ...(options.extensionCommands ?? []).map((command) => command.name)]
     .filter((name, index, all) => all.indexOf(name) === index)
     .sort((a, b) => {
@@ -646,6 +764,35 @@ export async function runRepl(options: ReplOptions): Promise<number> {
       const suffix = description === undefined ? "" : `  ·  ${description}`;
       return { value: name, label: `/${name}${suffix}` };
     });
+
+  const slashArguments: SlashArgumentProviders = {
+    login: () => (options.providers?.providerIds() ?? []).map((id) => ({
+      value: id,
+      label: id === "deepseek" ? "Recommended" : "API key / subscription",
+    })),
+    logout: () => (options.providers?.providerIds() ?? []).map((id) => ({
+      value: id,
+      label: "remove saved credentials",
+    })),
+    provider: () => (options.providers?.providerIds() ?? []).map((id) => ({
+      value: id,
+      label: id === "deepseek" ? "Recommended" : "",
+    })),
+    model: () => (options.providers?.modelCatalog?.() ?? [])
+      .filter((entry) => !entry.custom)
+      .map((entry) => ({
+        value: entry.id,
+        label: entry.provider === options.providers?.provider && entry.model === options.providers?.model
+          ? "current"
+          : entry.provider,
+      })),
+    permissions: [
+      { value: "ask-first", label: "ask before writes and shell" },
+      { value: "workspace", label: "auto-allow workspace edits" },
+      { value: "unrestricted", label: "allow without sandbox" },
+      { value: "plan", label: "toggle read-only plan mode" },
+    ],
+  };
 
   let controller: AbortController | undefined;
   let questionMode = false;
@@ -834,6 +981,7 @@ export async function runRepl(options: ReplOptions): Promise<number> {
     const editor = new EditorController(output, resolveDraft, {
       history: recent,
       slashCommands: commands,
+      slashArguments,
       color: terminalColorEnabled((output as { isTTY?: boolean }).isTTY === true, process.env),
       footerIdentity,
       ...(options.permissionPolicy !== undefined ? {
@@ -975,15 +1123,162 @@ export async function runRepl(options: ReplOptions): Promise<number> {
     }
   };
 
-  const chooseLoginProvider = (title = "Select a Provider for /login"): Promise<string | undefined> => {
-    const providers = options.providers;
-    if (providers === undefined) return Promise.resolve(undefined);
-    return chooseSetupOption(providers.providerIds(), providers.provider, title, providerPickerLabel);
+  const persistSetupIfReady = async (): Promise<void> => {
+    if (!options.signIn?.ready()) return;
+    try { await options.rememberProviderSetup?.(); }
+    catch (error: unknown) { write(`Could not save model setup: ${error instanceof Error ? error.message : String(error)}\n`); }
   };
 
-  const signInWithSubscription = async (target: "openai" | "xai"): Promise<void> => {
+  const loadProviderStatuses = async (): Promise<ReadonlyMap<string, ProviderCredentialStatus>> => {
+    const map = new Map<string, ProviderCredentialStatus>();
+    const providers = options.providers;
+    const statusFn = options.signIn?.credentialStatus;
+    if (providers === undefined || statusFn === undefined) return map;
+    for (const id of providers.providerIds()) {
+      try {
+        map.set(id, await statusFn.call(options.signIn, id));
+      } catch {
+        // Leave individual status absent if unavailable.
+      }
+    }
+    return map;
+  };
+
+  const formatProviderLabel = (
+    id: string,
+    statuses: ReadonlyMap<string, ProviderCredentialStatus>,
+  ): string => {
+    const base = providerPickerLabel(id);
+    const badge = formatStatusBadge(statuses.get(id));
+    return badge === undefined ? base : `${base} · ${badge}`;
+  };
+
+  const promptForApiKey = async (targetProvider: string): Promise<boolean> => {
     const signIn = options.signIn;
-    if (signIn?.oauth === undefined) {
+    if (signIn === undefined) return false;
+    const activeProvider = options.providers?.provider ?? signIn.provider;
+    const activeModel = options.providers?.model;
+    if (tuiInput === undefined) {
+      return runSignIn(readline, readNextLine, write, signIn, targetProvider, activeProvider, activeModel);
+    }
+
+    let resolveSecret!: (outcome: SecretInputOutcome) => void;
+    const pending = new Promise<SecretInputOutcome>((resolve) => { resolveSecret = resolve; });
+    const output = options.output as typeof options.output & { columns?: number; rows?: number };
+    const secret = new SecretInputController(output, resolveSecret, {
+      title: `API key for ${targetProvider} (saved to auth.json)`,
+    });
+    const resized = (): void => { secret.resized(); };
+    const closed = (): void => { secret.cancel("eof"); };
+    tuiInput.setRawHandler((chunk) => { secret.receive(chunk); });
+    output.on("resize", resized);
+    readline.once("close", closed);
+    options.input.once("end", closed);
+    let outcome: SecretInputOutcome;
+    try {
+      secret.begin();
+      outcome = await pending;
+    } finally {
+      tuiInput.setRawHandler(undefined);
+      output.off("resize", resized);
+      readline.off("close", closed);
+      options.input.off("end", closed);
+    }
+
+    if (outcome.status === "interrupt") {
+      interrupted = true;
+      readline.close();
+      return false;
+    }
+    if (outcome.status === "eof") {
+      readline.close();
+      return false;
+    }
+    if (outcome.status === "cancel") {
+      write("Cancelled; no key was stored.\n");
+      return false;
+    }
+    const key = outcome.value.trim();
+    if (key.length === 0) {
+      write("Nothing entered; no key was stored.\n");
+      return false;
+    }
+    return submitApiKey(write, signIn, targetProvider, key, activeProvider, activeModel);
+  };
+
+  const chooseModelInteractive = async (): Promise<ModelPickerResult | undefined> => {
+    const providers = options.providers;
+    if (providers === undefined || tuiInput === undefined) return undefined;
+    const statuses = await loadProviderStatuses();
+    const catalog = providers.modelCatalog?.() ?? providers.providerIds().map((id) => ({
+      id: `${id}/`,
+      provider: id,
+      model: "",
+      custom: true,
+    }));
+    const items: ModelPickerItem[] = catalog.map((entry) => {
+      const badge = formatStatusBadge(statuses.get(entry.provider));
+      if (entry.custom) {
+        return {
+          id: entry.id,
+          provider: entry.provider,
+          model: "",
+          label: `${entry.provider} · custom endpoint & model…`,
+          ...(badge === undefined ? {} : { badge }),
+          custom: true,
+        };
+      }
+      return {
+        id: entry.id,
+        provider: entry.provider,
+        model: entry.model,
+        label: `${entry.provider} / ${entry.model}`,
+        ...(badge === undefined ? {} : { badge }),
+      };
+    });
+    const activeId = `${providers.provider}/${providers.model ?? ""}`;
+    let resolveModel!: (result: ModelPickerResult | undefined) => void;
+    const pending = new Promise<ModelPickerResult | undefined>((resolve) => { resolveModel = resolve; });
+    const output = options.output as typeof options.output & { columns?: number; rows?: number };
+    const picker = new ModelPickerController(output, items, activeId, resolveModel);
+    const resized = (): void => { picker.resized(); };
+    const closed = (): void => { picker.cancel(); };
+    tuiInput.setRawHandler((chunk) => { picker.receive(chunk); });
+    output.on("resize", resized);
+    readline.once("close", closed);
+    options.input.once("end", closed);
+    try {
+      picker.begin();
+      return await pending;
+    } finally {
+      tuiInput.setRawHandler(undefined);
+      output.off("resize", resized);
+      readline.off("close", closed);
+      options.input.off("end", closed);
+    }
+  };
+
+  const chooseProvider = async (
+    title: string,
+    ids?: readonly string[],
+  ): Promise<string | undefined> => {
+    const providers = options.providers;
+    if (providers === undefined) return undefined;
+    const statuses = await loadProviderStatuses();
+    return chooseSetupOption(
+      ids ?? providers.providerIds(),
+      providers.provider,
+      title,
+      (id) => formatProviderLabel(id, statuses),
+    );
+  };
+
+  const signInWithSubscription = async (
+    target: "openai" | "xai",
+    activate = true,
+  ): Promise<void> => {
+    const signIn = options.signIn;
+    if (signIn?.oauth === undefined && signIn?.oauthForProvider === undefined) {
       write("OAuth sign-in is unavailable in this session.\n");
       return;
     }
@@ -991,12 +1286,36 @@ export async function runRepl(options: ReplOptions): Promise<number> {
     tuiInput?.setBusy(true);
     try {
       write("Waiting for subscription sign-in. Ctrl+C cancels.\n");
-      const failure = await signIn.oauth(target, controller.signal);
-      write(failure ?? `Signed in to ${target} subscription for this session. Ready for your next prompt.\n`);
+      const failure = signIn.oauthForProvider !== undefined
+        ? await signIn.oauthForProvider(target, controller.signal, { activate })
+        : await signIn.oauth!(target, controller.signal);
+      if (failure !== undefined) {
+        write(failure);
+      } else if (!activate && options.providers !== undefined && options.providers.provider !== target) {
+        write(`Signed in to ${target} subscription. Active model unchanged (${options.providers.provider}${options.providers.model ? ` / ${options.providers.model}` : ""}). Use /model to switch.\n`);
+      } else {
+        write(`Signed in to ${target} subscription for this session. Ready for your next prompt.\n`);
+      }
     } finally {
       tuiInput?.setBusy(false);
       controller = undefined;
     }
+  };
+
+  const promptMissingSetup = async (): Promise<boolean> => {
+    const providers = options.providers;
+    if (providers === undefined) return false;
+    for (const field of providers.missingSetup ?? []) {
+      write(field === "model" ? "Model ID (Enter cancels): " : "API endpoint URL (Enter cancels): ");
+      const value = (await readNextLine())?.trim();
+      if (!value) return false;
+      const configured = field === "model"
+        ? await providers.changeModel(value, "setup")
+        : await providers.changeEndpoint(value, "setup");
+      write(configured.message);
+      if (!configured.ok) return false;
+    }
+    return true;
   };
 
   const connectProvider = async (startup: boolean): Promise<void> => {
@@ -1005,23 +1324,68 @@ export async function runRepl(options: ReplOptions): Promise<number> {
     const wasReady = signIn.ready();
     signingIn = true;
     try {
-      const chosen = await chooseLoginProvider(startup ? "Connect a model · Select a Provider" : undefined);
+      const statuses = await loadProviderStatuses();
+      const chosen = await chooseSetupOption(
+        providers.providerIds(),
+        providers.provider,
+        startup ? "Connect a model · Select a Provider" : "Select a Provider for /login",
+        (id) => formatProviderLabel(id, statuses),
+      );
       if (chosen === undefined) {
         write("No Provider selected; no key was stored.\n");
         return;
       }
+
+      const shouldActivate = startup || !wasReady || signIn.submitForProvider === undefined;
+      if (!shouldActivate) {
+        const status = statuses.get(chosen);
+        const supportsOAuth = (signIn.oauth !== undefined || signIn.oauthForProvider !== undefined)
+          && (chosen === "openai" || chosen === "xai");
+        const hasStored = status?.hasStoredApiKey === true || status?.hasStoredOAuth === true;
+        const actions: string[] = ["key"];
+        if (supportsOAuth) actions.push("oauth");
+        if (hasStored && signIn.clearCredentials !== undefined) actions.push("remove");
+
+        let action: string | undefined = "key";
+        if (actions.length > 1) {
+          const badge = formatStatusBadge(status);
+          action = await chooseSetupOption(
+            actions,
+            "key",
+            `Manage ${chosen} credentials${badge ? ` (${badge})` : ""}`,
+            (id) => {
+              if (id === "key") return status?.hasStoredApiKey ? "Replace saved API key" : "Enter an API key";
+              if (id === "oauth") {
+                return status?.hasStoredOAuth
+                  ? "Re-authenticate subscription (OAuth)"
+                  : chosen === "openai" ? "Sign in with ChatGPT" : "Sign in with xAI";
+              }
+              return "Remove saved credential";
+            },
+          );
+          if (action === undefined) {
+            write("Cancelled; credentials unchanged.\n");
+            return;
+          }
+        }
+
+        if (action === "remove") {
+          write(`${await signIn.clearCredentials!(chosen, "all")}\n`);
+          return;
+        }
+        if (action === "oauth" && (chosen === "openai" || chosen === "xai")) {
+          await signInWithSubscription(chosen, chosen === providers.provider);
+          return;
+        }
+        await promptForApiKey(chosen);
+        return;
+      }
+
       const selected = await providers.select(chosen, "setup");
       write(selected.message);
       if (!selected.ok || (startup && signIn.ready())) return;
 
-      for (const field of providers.missingSetup ?? []) {
-        write(field === "model" ? "Model ID (Enter cancels): " : "API endpoint URL (Enter cancels): ");
-        const value = (await readNextLine())?.trim();
-        if (!value) return;
-        const configured = field === "model" ? await providers.changeModel(value, "setup") : await providers.changeEndpoint(value, "setup");
-        write(configured.message);
-        if (!configured.ok) return;
-      }
+      if (!(await promptMissingSetup())) return;
       if (startup && signIn.ready()) return;
 
       if (signIn.oauth !== undefined && (chosen === "openai" || chosen === "xai")) {
@@ -1029,17 +1393,14 @@ export async function runRepl(options: ReplOptions): Promise<number> {
           id === "key" ? "Enter an API key" : chosen === "openai" ? "Sign in with ChatGPT" : "Sign in with xAI");
         if (method === undefined) return;
         if (method === "oauth") {
-          await signInWithSubscription(chosen);
+          await signInWithSubscription(chosen, true);
           return;
         }
       }
-      await runSignIn(readline, readNextLine, write, signIn);
+      await promptForApiKey(chosen);
     } finally {
       signingIn = false;
-      if (!wasReady && signIn.ready()) {
-        try { await options.rememberProviderSetup?.(); }
-        catch (error: unknown) { write(`Could not save model setup: ${error instanceof Error ? error.message : String(error)}\n`); }
-      }
+      await persistSetupIfReady();
     }
   };
 
@@ -1055,9 +1416,19 @@ export async function runRepl(options: ReplOptions): Promise<number> {
       return;
     }
     if (!missingKey) return;
+    const activeProvider = options.providers?.provider ?? options.signIn.provider;
     signingIn = true;
     try {
-      await runSignIn(readline, readNextLine, write, options.signIn);
+      if (options.signIn.oauth !== undefined && (activeProvider === "openai" || activeProvider === "xai")) {
+        const method = await chooseSetupOption(["key", "oauth"], "key", `Connect ${activeProvider} · Choose a sign-in method`, (id) =>
+          id === "key" ? "Enter an API key" : activeProvider === "openai" ? "Sign in with ChatGPT" : "Sign in with xAI");
+        if (method === undefined) return;
+        if (method === "oauth") {
+          await signInWithSubscription(activeProvider, true);
+          return;
+        }
+      }
+      await promptForApiKey(activeProvider);
     } finally {
       signingIn = false;
     }
@@ -1133,13 +1504,57 @@ export async function runRepl(options: ReplOptions): Promise<number> {
       if (outcome === "exit") {
         break;
       }
-      if (typeof outcome === "object" && outcome.kind === "login") {
-        if (outcome.providerArgument === "__logout__") {
-          const result = await options.signIn?.signOut?.();
-          write(`${result ?? "Signed out of the current OAuth subscription."}\n`);
-          showPrompt();
-          continue;
+      if (typeof outcome === "object" && outcome.kind === "logout") {
+        const signIn = options.signIn;
+        if (signIn !== undefined) {
+          if (outcome.providerArgument.length > 0) {
+            if (signIn.clearCredentials !== undefined) {
+              write(`${await signIn.clearCredentials(outcome.providerArgument, "all")}\n`);
+            } else {
+              const result = await signIn.signOut?.();
+              write(`${result ?? "Signed out of the current OAuth subscription."}\n`);
+            }
+          } else if (options.providers !== undefined && signIn.credentialStatus !== undefined && signIn.clearCredentials !== undefined) {
+            const statuses = await loadProviderStatuses();
+            const storedIds = options.providers.providerIds().filter((id) => {
+              const status = statuses.get(id);
+              return status?.hasStoredApiKey === true || status?.hasStoredOAuth === true;
+            });
+            if (storedIds.length === 0) {
+              const activeStatus = statuses.get(options.providers.provider);
+              const envHint = activeStatus?.source === "env"
+                ? ` (${activeStatus.detail} is set in your environment and cannot be cleared by /logout.)`
+                : "";
+              write(`No saved credentials found in auth.json or oauth.json.${envHint}\n`);
+            } else {
+              signingIn = true;
+              let chosen: string | undefined;
+              try {
+                chosen = await chooseSetupOption(
+                  storedIds,
+                  options.providers.provider,
+                  "Select a Provider to /logout",
+                  (id) => formatProviderLabel(id, statuses),
+                );
+              } finally {
+                signingIn = false;
+              }
+              if (chosen === undefined) {
+                write("Cancelled; no credentials were removed.\n");
+              } else {
+                write(`${await signIn.clearCredentials(chosen, "all")}\n`);
+              }
+            }
+          } else {
+            const result = await signIn.signOut?.();
+            write(`${result ?? "Signed out of the current OAuth subscription."}\n`);
+          }
         }
+        if (tuiInput !== undefined && inputClosed) break;
+        showPrompt();
+        continue;
+      }
+      if (typeof outcome === "object" && outcome.kind === "login") {
         if (outcome.providerArgument === "oauth" || /^oauth\s+(openai|xai)$/.test(outcome.providerArgument)) {
           const [, requested] = outcome.providerArgument.split(/\s+/, 2);
           const target = requested ?? options.providers?.provider ?? options.providerName;
@@ -1148,7 +1563,7 @@ export async function runRepl(options: ReplOptions): Promise<number> {
             showPrompt();
             continue;
           }
-          if (options.signIn?.oauth === undefined) {
+          if (options.signIn?.oauth === undefined && options.signIn?.oauthForProvider === undefined) {
             write("OAuth sign-in is unavailable in this session.\n");
             showPrompt();
             continue;
@@ -1158,7 +1573,8 @@ export async function runRepl(options: ReplOptions): Promise<number> {
             write(selected.message);
             if (!selected.ok) { showPrompt(); continue; }
           }
-          await signInWithSubscription(target);
+          await signInWithSubscription(target, true);
+          await persistSetupIfReady();
           showPrompt();
           continue;
         }
@@ -1168,37 +1584,98 @@ export async function runRepl(options: ReplOptions): Promise<number> {
             showPrompt();
             continue;
           }
-          const selected = await options.providers.select(outcome.providerArgument);
-          write(selected.message);
-          if (!selected.ok) {
+          const target = outcome.providerArgument;
+          if (!options.providers.providerIds().includes(target)) {
+            write("Unknown Provider. Use /login to see the available Providers.\n");
             showPrompt();
             continue;
           }
-        } else if (options.providers !== undefined && options.signIn !== undefined) {
+          const shouldActivate = options.signIn === undefined
+            || !options.signIn.ready()
+            || options.signIn.submitForProvider === undefined;
+          if (shouldActivate) {
+            const selected = await options.providers.select(target);
+            write(selected.message);
+            if (!selected.ok) {
+              showPrompt();
+              continue;
+            }
+          }
+          if (options.signIn !== undefined) {
+            signingIn = true;
+            try {
+              await promptForApiKey(target);
+            } finally {
+              signingIn = false;
+            }
+            if (target === options.providers.provider) await persistSetupIfReady();
+          }
+          if (tuiInput !== undefined && inputClosed) break;
+          showPrompt();
+          continue;
+        }
+        if (options.providers !== undefined && options.signIn !== undefined) {
           await connectProvider(false);
-          if (inputClosed) break;
+          if (tuiInput !== undefined && inputClosed) break;
           showPrompt();
           continue;
         }
         if (options.signIn !== undefined) {
           signingIn = true;
           try {
-            await runSignIn(readline, readNextLine, write, options.signIn);
+            await promptForApiKey(options.signIn.provider);
           } finally {
             signingIn = false;
           }
+          await persistSetupIfReady();
         }
-        if (inputClosed) break;
+        if (tuiInput !== undefined && inputClosed) break;
         showPrompt();
         continue;
       }
       if (typeof outcome === "object" && (outcome.kind === "provider" || outcome.kind === "model" || outcome.kind === "endpoint")) {
         if (options.providers !== undefined) {
+          if (outcome.kind === "model" && outcome.argument.length === 0 && tuiInput !== undefined) {
+            signingIn = true;
+            let chosen: ModelPickerResult | undefined;
+            try {
+              chosen = await chooseModelInteractive();
+            } finally {
+              signingIn = false;
+            }
+            if (chosen === undefined) {
+              write("No model selected; current model retained.\n");
+              if (inputClosed) break;
+              showPrompt();
+              continue;
+            }
+            if (chosen.kind === "item" && chosen.item.custom) {
+              const selected = await options.providers.select(chosen.item.provider, "setup");
+              write(selected.message);
+              if (selected.ok && await promptMissingSetup()) {
+                await signInAfterProviderSelection();
+                await persistSetupIfReady();
+              }
+            } else {
+              const spec = chosen.kind === "custom-model" ? chosen.spec : chosen.item.id;
+              const selected = options.providers.selectModel !== undefined
+                ? await options.providers.selectModel(spec)
+                : await options.providers.changeModel(spec);
+              write(selected.message);
+              if (selected.ok) {
+                await signInAfterProviderSelection();
+                await persistSetupIfReady();
+              }
+            }
+            if (inputClosed) break;
+            showPrompt();
+            continue;
+          }
           if (outcome.kind === "provider" && outcome.argument.length === 0 && tuiInput !== undefined) {
             signingIn = true;
             let chosen: string | undefined;
             try {
-              chosen = await chooseLoginProvider();
+              chosen = await chooseProvider("Select a Provider");
             } finally {
               signingIn = false;
             }
@@ -1210,18 +1687,30 @@ export async function runRepl(options: ReplOptions): Promise<number> {
             }
             const selected = await options.providers.select(chosen);
             write(selected.message);
-            if (selected.ok) await signInAfterProviderSelection();
+            if (selected.ok) {
+              await signInAfterProviderSelection();
+              await persistSetupIfReady();
+            }
             if (inputClosed) break;
             showPrompt();
             continue;
           }
           const selected = outcome.kind === "provider"
             ? await options.providers.select(outcome.argument)
-            : outcome.kind === "model" ? await options.providers.changeModel(outcome.argument)
+            : outcome.kind === "model"
+              ? (options.providers.selectModel !== undefined
+                ? await options.providers.selectModel(outcome.argument)
+                : await options.providers.changeModel(outcome.argument))
               : await options.providers.changeEndpoint(outcome.argument);
           write(selected.message);
-          if (selected.ok && outcome.kind === "provider") await signInAfterProviderSelection();
+          if (selected.ok) {
+            if (outcome.kind === "provider" || outcome.kind === "model") {
+              await signInAfterProviderSelection();
+            }
+            await persistSetupIfReady();
+          }
         }
+        if (tuiInput !== undefined && inputClosed) break;
         showPrompt();
         continue;
       }
@@ -1329,6 +1818,9 @@ export async function runRepl(options: ReplOptions): Promise<number> {
       } catch (error: unknown) {
         const message = error instanceof Error ? error.message : "Unknown error";
         write(`Agent failed: ${message}\n`);
+        if (options.signIn !== undefined && isAuthenticationError(error, message)) {
+          await writeAuthRecoveryHint(write, options.signIn, options.providers?.provider ?? options.signIn.provider);
+        }
       } finally {
         controller = undefined;
         tuiInput?.setBusy(false);

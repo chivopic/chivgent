@@ -4,10 +4,25 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { CredentialResolver } from "../auth/credentials.js";
 import { EnvCredentialSource } from "../auth/env-credentials.js";
-import { defaultAuthFile, FileCredentialSource, writeApiKey } from "../auth/file-credentials.js";
+import {
+  AuthFileError,
+  defaultAuthFile,
+  FileCredentialSource,
+  maskSecret,
+  readStoredApiKeys,
+  removeApiKey,
+  writeApiKey,
+} from "../auth/file-credentials.js";
 import { RuntimeCredentialSource } from "../auth/runtime-credentials.js";
 import { removeOAuthCredential, signInOpenAI, signInXAI, revokeOAuthCredential, readOAuthCredentials } from "../auth/oauth.js";
-import type { SignIn, ProviderControl, ProviderSelection } from "../repl.js";
+import type {
+  CredentialSubmitResult,
+  ModelCatalogEntry,
+  ProviderControl,
+  ProviderCredentialStatus,
+  ProviderSelection,
+  SignIn,
+} from "../repl.js";
 import { createConfiguredClient } from "./client.js";
 import { DeferredLLMClient } from "./deferred-client.js";
 import { OAuthRefreshingLLMClient } from "./oauth-client.js";
@@ -27,6 +42,31 @@ function firstValue(environment: NodeJS.ProcessEnv, names: readonly string[]): s
   return undefined;
 }
 
+function firstEnvKey(environment: NodeJS.ProcessEnv, names: readonly string[]): string | undefined {
+  for (const name of names) {
+    const value = environment[name];
+    if (value !== undefined && value.length > 0) return name;
+  }
+  return undefined;
+}
+
+export function formatCredentialStatus(status: ProviderCredentialStatus): string {
+  switch (status.source) {
+    case "startup":
+      return "--api-key";
+    case "env":
+      return `env (${status.detail ?? "ENV"})`;
+    case "file":
+      return status.detail ? `auth.json (${status.detail})` : "auth.json";
+    case "oauth":
+      return "OAuth subscription";
+    case "unknown":
+      return `auth.json error (${status.detail ?? "unreadable"})`;
+    case "none":
+      return "not configured";
+  }
+}
+
 /** The active Provider is mutable; the Agent and compactor keep the same LLM proxy. */
 export class InteractiveProvider implements SignIn, ProviderControl {
   readonly authFile: string;
@@ -34,6 +74,7 @@ export class InteractiveProvider implements SignIn, ProviderControl {
   private readonly choices = new Map<string, Choice>();
   private ignoreStartupKey = false;
   private readonly oauthModes = new Set<"openai" | "xai">();
+  private activeAuthSummary?: string;
 
   constructor(
     private readonly options: CliOptions,
@@ -43,13 +84,18 @@ export class InteractiveProvider implements SignIn, ProviderControl {
     authFile: string = defaultAuthFile(environment),
   ) {
     this.authFile = authFile;
-    this.active = { provider: options.provider, ...(options.model === undefined ? {} : { model: options.model }),
-      ...(options.baseURL === undefined ? {} : { baseURL: options.baseURL }) };
+    this.active = {
+      provider: options.provider,
+      ...(options.model === undefined ? {} : { model: options.model }),
+      ...(options.baseURL === undefined ? {} : { baseURL: options.baseURL }),
+    };
     this.choices.set(options.provider, this.active);
+    this.activeAuthSummary = this.initialSyncAuthSummary(options.provider);
   }
 
   get provider(): string { return this.active.provider; }
   get model(): string | undefined { return this.active.model; }
+  get authSummary(): string | undefined { return this.activeAuthSummary; }
   ready(): boolean { return this.llm.ready; }
   providerIds(): readonly string[] { return this.registry.ids(); }
 
@@ -61,6 +107,139 @@ export class InteractiveProvider implements SignIn, ProviderControl {
   }
 
   private get setupFile(): string { return path.join(path.dirname(this.authFile), "model-setup.json"); }
+
+  private initialSyncAuthSummary(id: string): string | undefined {
+    if (!this.registry.has(id)) return undefined;
+    if (id === this.options.provider && !this.ignoreStartupKey && Boolean(this.options.apiKey)) {
+      return "--api-key";
+    }
+    const envVar = this.activeEnvKey(id);
+    if (envVar !== undefined) return `env (${envVar})`;
+    return undefined;
+  }
+
+  private credentialEnvironment(id: string): NodeJS.ProcessEnv {
+    // A switched compatible endpoint must not inherit OpenAI's own API key.
+    return id === "openai-compatible" && this.options.provider !== id
+      ? { ...this.environment, OPENAI_API_KEY: undefined }
+      : this.environment;
+  }
+
+  private activeEnvKey(id: string): string | undefined {
+    const definition = this.registry.get(id);
+    return firstEnvKey(this.credentialEnvironment(id), definition.envKeys);
+  }
+
+  async refreshAuthSummary(): Promise<void> {
+    const status = await this.credentialStatus(this.active.provider);
+    this.activeAuthSummary = formatCredentialStatus(status);
+  }
+
+  async credentialStatus(providerId: string = this.active.provider): Promise<ProviderCredentialStatus> {
+    const id = providerId;
+    const supportsOAuth = id === "openai" || id === "xai";
+    if (!this.registry.has(id)) {
+      return {
+        provider: id,
+        source: "none",
+        hasStoredApiKey: false,
+        hasStoredOAuth: false,
+        startupOverride: false,
+        supportsOAuth: false,
+      };
+    }
+
+    const startupOverride = id === this.options.provider && !this.ignoreStartupKey && Boolean(this.options.apiKey);
+    const envOverride = this.activeEnvKey(id);
+
+    let storedKey: string | undefined;
+    let authFileError: string | undefined;
+    try {
+      const keys = await readStoredApiKeys(this.authFile);
+      const value = keys[id];
+      if (value !== undefined && value.length > 0) storedKey = value;
+    } catch (error: unknown) {
+      authFileError = error instanceof AuthFileError
+        ? error.message
+        : error instanceof Error ? error.message : String(error);
+    }
+
+    let hasStoredOAuth = false;
+    if (supportsOAuth) {
+      try {
+        hasStoredOAuth = (await readOAuthCredentials(this.oauthFile)).some((item) => item.provider === id);
+      } catch {
+        hasStoredOAuth = false;
+      }
+    }
+
+    const baseURL = this.choices.get(id)?.baseURL
+      ?? firstValue(this.environment, this.registry.get(id).baseUrlEnvKeys)
+      ?? this.registry.get(id).defaultBaseURL;
+    const oauthUsable = hasStoredOAuth && (id !== "xai" || baseURL === undefined || baseURL === "https://api.x.ai/v1");
+
+    let source: ProviderCredentialStatus["source"];
+    let detail: string | undefined;
+    if (supportsOAuth && this.oauthModes.has(id) && oauthUsable) {
+      source = "oauth";
+      detail = "OAuth subscription";
+    } else if (startupOverride) {
+      source = "startup";
+      detail = "--api-key";
+    } else if (envOverride !== undefined) {
+      source = "env";
+      detail = envOverride;
+    } else if (storedKey !== undefined) {
+      source = "file";
+      detail = maskSecret(storedKey);
+    } else if (authFileError !== undefined) {
+      source = "unknown";
+      detail = authFileError;
+    } else if (oauthUsable) {
+      source = "oauth";
+      detail = "OAuth subscription";
+    } else {
+      source = "none";
+    }
+
+    return {
+      provider: id,
+      source,
+      ...(detail === undefined ? {} : { detail }),
+      hasStoredApiKey: storedKey !== undefined,
+      hasStoredOAuth,
+      ...(envOverride === undefined ? {} : { envOverride }),
+      startupOverride,
+      supportsOAuth,
+    };
+  }
+
+  modelCatalog(): readonly ModelCatalogEntry[] {
+    const entries: ModelCatalogEntry[] = [];
+    for (const id of this.registry.ids()) {
+      const definition = this.registry.get(id);
+      const seen = new Set<string>();
+      const addModel = (model: string | undefined): void => {
+        if (model === undefined || model.length === 0 || seen.has(model)) return;
+        seen.add(model);
+        entries.push({ id: `${id}/${model}`, provider: id, model });
+      };
+      if (this.active.provider === id) addModel(this.active.model);
+      addModel(this.choices.get(id)?.model);
+      addModel(firstValue(this.environment, definition.modelEnvKeys));
+      addModel(definition.defaultModel);
+      for (const suggested of definition.suggestedModels ?? []) addModel(suggested);
+      if (definition.requiresBaseURL) {
+        entries.push({
+          id: `${id}::__custom__`,
+          provider: id,
+          model: "",
+          custom: true,
+        });
+      }
+    }
+    return entries;
+  }
 
   async rememberSetup(): Promise<void> {
     const { provider, model, baseURL } = this.active;
@@ -100,7 +279,10 @@ export class InteractiveProvider implements SignIn, ProviderControl {
     const definition = this.registry.get(id);
     const model = firstValue(this.environment, definition.modelEnvKeys) ?? saved.model;
     const baseURL = firstValue(this.environment, definition.baseUrlEnvKeys) ?? saved.baseURL ?? definition.defaultBaseURL;
-    if (this.ready() && model === this.active.model && baseURL === this.active.baseURL) return;
+    if (this.ready() && model === this.active.model && baseURL === this.active.baseURL) {
+      await this.refreshAuthSummary();
+      return;
+    }
     if (definition.requiresBaseURL && baseURL === undefined) return;
     const selected = await this.configure(id, model, baseURL);
     if (!selected.ok) throw new Error(selected.message.trim());
@@ -134,15 +316,29 @@ export class InteractiveProvider implements SignIn, ProviderControl {
   }
 
   async oauth(provider: "openai" | "xai", signal?: AbortSignal): Promise<string | undefined> {
-    if (this.active.provider !== provider) return `Select ${provider} with /provider ${provider} before signing in.\n`;
-    if (this.active.model === undefined) return `Set a model first with /model MODEL before signing in to ${provider}.\n`;
-    if (provider === "xai" && this.active.baseURL !== undefined && this.active.baseURL !== "https://api.x.ai/v1") {
-      return "xAI subscription OAuth cannot be used with a custom endpoint.\n";
+    return this.oauthForProvider(provider, signal, { activate: true });
+  }
+
+  async oauthForProvider(
+    provider: "openai" | "xai",
+    signal?: AbortSignal,
+    options?: { readonly activate?: boolean },
+  ): Promise<string | undefined> {
+    const activate = options?.activate ?? true;
+    if (activate) {
+      if (this.active.provider !== provider) return `Select ${provider} with /model or /provider ${provider} before signing in.\n`;
+      if (this.active.model === undefined) return `Set a model first with /model MODEL before signing in to ${provider}.\n`;
+      if (provider === "xai" && this.active.baseURL !== undefined && this.active.baseURL !== "https://api.x.ai/v1") {
+        return "xAI subscription OAuth cannot be used with a custom endpoint.\n";
+      }
     }
     try {
       if (provider === "openai") await signInOpenAI({ appName: "Chivgent", file: this.oauthFile, signal });
       else await signInXAI({ file: this.oauthFile, write: (text) => process.stderr.write(text), signal });
       signal?.throwIfAborted();
+      if (!activate && this.active.provider !== provider) {
+        return undefined;
+      }
       let model = this.active.model;
       if (provider === "openai") {
         const credential = (await readOAuthCredentials(this.oauthFile)).find((item) => item.provider === provider);
@@ -163,6 +359,7 @@ export class InteractiveProvider implements SignIn, ProviderControl {
       }
       this.oauthModes.add(provider);
       this.llm.set(new OAuthRefreshingLLMClient(provider, model ?? "", this.oauthFile));
+      this.activeAuthSummary = "OAuth subscription";
       return undefined;
     } catch (error: unknown) {
       return signal?.aborted ? "Subscription sign-in cancelled.\n" : `${error instanceof Error ? error.message : "OAuth sign-in failed."}\n`;
@@ -172,18 +369,71 @@ export class InteractiveProvider implements SignIn, ProviderControl {
   async signOut(): Promise<string | undefined> {
     const provider = this.active.provider;
     if (provider !== "openai" && provider !== "xai") return `No OAuth subscription is active for ${provider}.`;
-    try {
-      const saved = (await readOAuthCredentials(this.oauthFile)).find((item) => item.provider === provider);
-      const revoked = saved === undefined ? true : await revokeOAuthCredential(saved);
-      await removeOAuthCredential(provider, this.oauthFile);
-      this.oauthModes.delete(provider);
-      const replacement = await createConfiguredClient(this.clientOptions(this.active), this.registry, this.credentialResolver(provider), this.oauthFile);
-      if (typeof replacement !== "string") this.llm.set(replacement);
-      else this.llm.clear(replacement);
-      return revoked ? `Signed out of ${provider} subscription.` : `Signed out locally; remote revocation was not confirmed. Disconnect this app in the provider's account settings.`;
-    } catch (error: unknown) {
-      return error instanceof Error ? error.message : "Could not sign out.";
+    return this.clearCredentials(provider, "oauth");
+  }
+
+  async clearCredentials(
+    providerId: string,
+    scope: "all" | "api-key" | "oauth" = "all",
+  ): Promise<string> {
+    const id = providerId.trim();
+    if (!this.registry.has(id)) {
+      return `Unknown Provider: ${id}.`;
     }
+    let removedKey = false;
+    let removedOAuth = false;
+    let revoked = true;
+    try {
+      if (scope === "all" || scope === "api-key") {
+        removedKey = await removeApiKey(id, this.authFile);
+      }
+      if ((scope === "all" || scope === "oauth") && (id === "openai" || id === "xai")) {
+        const saved = (await readOAuthCredentials(this.oauthFile)).find((item) => item.provider === id);
+        if (saved !== undefined) {
+          revoked = await revokeOAuthCredential(saved);
+          await removeOAuthCredential(id, this.oauthFile);
+          removedOAuth = true;
+        }
+        this.oauthModes.delete(id);
+      }
+      if (id === this.active.provider) {
+        const replacement = await createConfiguredClient(
+          this.clientOptions(this.active),
+          this.registry,
+          this.credentialResolver(id),
+          this.oauthFile,
+        );
+        if (typeof replacement !== "string") this.llm.set(replacement);
+        else this.llm.clear(replacement);
+        await this.refreshAuthSummary();
+      }
+    } catch (error: unknown) {
+      return error instanceof Error ? error.message : "Could not clear credentials.";
+    }
+
+    const envVar = this.activeEnvKey(id);
+    const envNote = envVar === undefined
+      ? ""
+      : ` Note: ${envVar} is still set in your environment.`;
+
+    if (!removedKey && !removedOAuth) {
+      if (scope === "oauth") {
+        return `Signed out of ${id} subscription.`;
+      }
+      return envVar === undefined
+        ? `No saved credentials found for ${id}.`
+        : `No saved credentials for ${id} in auth.json. (${envVar} is set in your environment and cannot be cleared by /logout.)`;
+    }
+    const revokeNote = !removedOAuth || revoked
+      ? ""
+      : " Remote revocation was not confirmed; disconnect this app in the provider's account settings.";
+    if (removedKey && removedOAuth) {
+      return `Removed saved API key and signed out of ${id} subscription.${revokeNote}${envNote}`;
+    }
+    if (removedKey) {
+      return `Removed saved API key for ${id}.${envNote}`;
+    }
+    return `Signed out of ${id} subscription.${revokeNote}${envNote}`;
   }
 
   private get oauthFile(): string { return path.join(path.dirname(this.authFile), "oauth.json"); }
@@ -193,7 +443,7 @@ export class InteractiveProvider implements SignIn, ProviderControl {
       definition.requiresBaseURL && this.active.baseURL === undefined ? "/endpoint URL" : undefined]
       .filter(Boolean).join(" and ");
     return missing ? `Configure ${this.active.provider} with ${missing}.`
-      : `No API key for ${this.active.provider}. Run /login or use /provider to switch.`;
+      : `No API key for ${this.active.provider}. Run /login or use /model to switch.`;
   }
 
   describe(): string {
@@ -207,13 +457,13 @@ export class InteractiveProvider implements SignIn, ProviderControl {
       const url = definition.requiresBaseURL && configuredURL === undefined ? ", base URL required" : "";
       return `  ${id === this.active.provider ? "●" : " "} ${id.padEnd(18)}${model}${url}`;
     });
-    return `Current: ${current}${this.llm.ready ? " · ready" : " · setup needed"}\n${entries.join("\n")}\nUse /provider NAME to switch, /model MODEL to set its model, /endpoint URL for a custom endpoint, and /login for its key.\n`;
+    return `Current: ${current}${this.llm.ready ? " · ready" : " · setup needed"}\n${entries.join("\n")}\nUse /model PROVIDER/MODEL to switch, /endpoint URL for a custom endpoint, and /login for credentials.\n`;
   }
 
   async select(argument: string, mode?: "switch" | "setup"): Promise<ProviderSelection> {
     const id = argument.trim();
     if (!this.registry.has(id)) {
-      return { ok: false, message: "Unknown Provider. Use /provider to see the available choices.\n" };
+      return { ok: false, message: "Unknown Provider. Use /model to choose a provider and model.\n" };
     }
     return this.configure(id, undefined, undefined, mode);
   }
@@ -221,7 +471,26 @@ export class InteractiveProvider implements SignIn, ProviderControl {
   async changeModel(model: string, mode?: "switch" | "setup"): Promise<ProviderSelection> {
     const value = model.trim();
     if (value.length === 0 || /\s/.test(value)) {
-      return { ok: false, message: "Use /model MODEL (one model id).\n" };
+      return { ok: false, message: "Use /model MODEL or /model PROVIDER/MODEL.\n" };
+    }
+    return this.configure(this.active.provider, value, this.active.baseURL, mode);
+  }
+
+  async selectModel(spec: string, mode: "switch" | "setup" = "switch"): Promise<ProviderSelection> {
+    const value = spec.trim();
+    if (value.length === 0 || /\s/.test(value)) {
+      return { ok: false, message: "Use /model MODEL or /model PROVIDER/MODEL.\n" };
+    }
+    const slashIndex = value.indexOf("/");
+    if (slashIndex > 0) {
+      const candidateProvider = value.slice(0, slashIndex);
+      const candidateModel = value.slice(slashIndex + 1);
+      if (this.registry.has(candidateProvider)) {
+        if (candidateModel.length === 0) {
+          return { ok: false, message: "Use /model PROVIDER/MODEL (model id cannot be empty).\n" };
+        }
+        return this.configure(candidateProvider, candidateModel, undefined, mode);
+      }
     }
     return this.configure(this.active.provider, value, this.active.baseURL, mode);
   }
@@ -238,18 +507,46 @@ export class InteractiveProvider implements SignIn, ProviderControl {
   }
 
   async submit(apiKey: string): Promise<string | undefined> {
-    const definition = this.registry.get(this.active.provider);
+    const result = await this.submitForProvider(this.active.provider, apiKey);
+    return result.error;
+  }
+
+  async submitForProvider(providerId: string, apiKey: string): Promise<CredentialSubmitResult> {
+    const id = providerId.trim();
+    if (!this.registry.has(id)) {
+      return { error: `Unknown Provider: ${id}.` };
+    }
+    const envVar = this.activeEnvKey(id);
+    const warning = envVar === undefined
+      ? undefined
+      : `Note: ${envVar} is set in your environment and takes precedence over auth.json after restarts or model switches.`;
+
+    if (id !== this.active.provider) {
+      try {
+        await writeApiKey(id, apiKey, this.authFile);
+      } catch (error: unknown) {
+        return { error: error instanceof Error ? error.message : String(error) };
+      }
+      if (id === "openai" || id === "xai") this.oauthModes.delete(id);
+      return { ...(warning === undefined ? {} : { warning }) };
+    }
+
+    const definition = this.registry.get(id);
     if (this.active.model === undefined || (definition.requiresBaseURL && this.active.baseURL === undefined)) {
       try {
-        await writeApiKey(this.active.provider, apiKey, this.authFile);
+        await writeApiKey(id, apiKey, this.authFile);
       } catch (error: unknown) {
-        return error instanceof Error ? error.message : String(error);
+        return { error: error instanceof Error ? error.message : String(error) };
       }
-      if (this.active.provider === "openai" || this.active.provider === "xai") this.oauthModes.delete(this.active.provider);
-      if (this.active.provider === this.options.provider) this.ignoreStartupKey = true;
-      this.llm.clear(`Configure ${this.active.provider} before using its API key.`);
-      return undefined;
+      if (id === "openai" || id === "xai") this.oauthModes.delete(id);
+      if (id === this.options.provider) this.ignoreStartupKey = true;
+      this.llm.clear(`Configure ${id} before using its API key.`);
+      this.activeAuthSummary = envVar === undefined
+        ? `auth.json (${maskSecret(apiKey)})`
+        : `env (${envVar})`;
+      return { ...(warning === undefined ? {} : { warning }) };
     }
+
     const nextOptions = this.clientOptions(this.active, apiKey);
     let client;
     try {
@@ -257,18 +554,19 @@ export class InteractiveProvider implements SignIn, ProviderControl {
         new RuntimeCredentialSource(apiKey),
       ]));
     } catch (error: unknown) {
-      return error instanceof Error ? error.message : String(error);
+      return { error: error instanceof Error ? error.message : String(error) };
     }
-    if (typeof client === "string") return client;
+    if (typeof client === "string") return { error: client };
     try {
-      await writeApiKey(this.active.provider, apiKey, this.authFile);
+      await writeApiKey(id, apiKey, this.authFile);
     } catch (error: unknown) {
-      return error instanceof Error ? error.message : String(error);
+      return { error: error instanceof Error ? error.message : String(error) };
     }
-    if (this.active.provider === "openai" || this.active.provider === "xai") this.oauthModes.delete(this.active.provider);
-    if (this.active.provider === this.options.provider) this.ignoreStartupKey = true;
+    if (id === "openai" || id === "xai") this.oauthModes.delete(id);
+    if (id === this.options.provider) this.ignoreStartupKey = true;
     this.llm.set(client);
-    return undefined;
+    this.activeAuthSummary = `auth.json (${maskSecret(apiKey)})`;
+    return { ...(warning === undefined ? {} : { warning }) };
   }
 
   private async configure(
@@ -290,6 +588,7 @@ export class InteractiveProvider implements SignIn, ProviderControl {
       const missing = [model === undefined ? "/model MODEL" : undefined,
         definition.requiresBaseURL && baseURL === undefined ? "/endpoint URL" : undefined].filter(Boolean).join(" and ");
       this.llm.clear(`Configure ${id} with ${missing}.`);
+      await this.refreshAuthSummary();
       return { ok: true, message: mode === "setup" ? "" : `Selected ${id}. Set ${missing} to continue.\n` };
     }
     if ((id === "openai" || id === "xai") && this.oauthModes.has(id)) {
@@ -299,6 +598,7 @@ export class InteractiveProvider implements SignIn, ProviderControl {
       this.active = choice;
       this.choices.set(id, choice);
       this.llm.set(new OAuthRefreshingLLMClient(id, model, this.oauthFile));
+      this.activeAuthSummary = "OAuth subscription";
       return { ok: true, message: `Selected ${id} subscription / ${model}.\n` };
     }
     let client;
@@ -318,18 +618,17 @@ export class InteractiveProvider implements SignIn, ProviderControl {
     if (typeof client === "string") {
       const guidance = credentialError ?? `API key needed for ${id}.`;
       this.llm.clear(guidance);
+      await this.refreshAuthSummary();
       if (mode === "setup") return { ok: true, message: credentialError === undefined ? "" : `${credentialError}\n` };
       return { ok: true, message: `Selected ${id} / ${model}. ${guidance}\n` };
     }
     this.llm.set(client);
+    await this.refreshAuthSummary();
     return { ok: true, message: `Selected ${id} / ${model}. Ready for your next prompt.\n` };
   }
 
   private credentialResolver(id: string): CredentialResolver {
-    // A switched compatible endpoint must not inherit OpenAI's own API key.
-    const credentialEnvironment = id === "openai-compatible" && this.options.provider !== id
-      ? { ...this.environment, OPENAI_API_KEY: undefined }
-      : this.environment;
+    const credentialEnvironment = this.credentialEnvironment(id);
     return new CredentialResolver([
       new RuntimeCredentialSource(id === this.options.provider && !this.ignoreStartupKey ? this.options.apiKey : undefined),
       new EnvCredentialSource(credentialEnvironment),
@@ -339,9 +638,13 @@ export class InteractiveProvider implements SignIn, ProviderControl {
 
   private clientOptions(choice: Choice, apiKey?: string): CliOptions {
     const { apiKey: _startupKey, model: _startupModel, baseURL: _startupURL, ...rest } = this.options;
-    return { ...rest, provider: choice.provider, ...(choice.model === undefined ? {} : { model: choice.model }),
+    return {
+      ...rest,
+      provider: choice.provider,
+      ...(choice.model === undefined ? {} : { model: choice.model }),
       ...(choice.baseURL === undefined ? {} : { baseURL: choice.baseURL }),
-      ...(apiKey === undefined ? {} : { apiKey }) };
+      ...(apiKey === undefined ? {} : { apiKey }),
+    };
   }
 }
 

@@ -1,10 +1,11 @@
 import { StringDecoder } from "node:string_decoder";
 import { EditorDocument, EditorPainter, editorFrame, type EditorOutput } from "./editor.js";
-import { slashSuggestions, type SlashSuggestion } from "./slash.js";
+import { slashSuggestions, type SlashArgumentProviders, type SlashSuggestion } from "./slash.js";
 
 export interface EditorControllerOptions {
   readonly history?: readonly string[];
   readonly slashCommands?: readonly SlashSuggestion[];
+  readonly slashArguments?: SlashArgumentProviders;
   readonly footerStatus?: () => string | undefined;
   /** Active provider and model. Omitted when either one is not set. */
   readonly footerIdentity?: () => string | undefined;
@@ -93,7 +94,12 @@ export class EditorController {
 
   private suggestions(): readonly SlashSuggestion[] {
     if (this.dismissedCommand === this.document.text) return [];
-    return slashSuggestions(this.document.text, this.document.cursor, this.options.slashCommands ?? []);
+    return slashSuggestions(
+      this.document.text,
+      this.document.cursor,
+      this.options.slashCommands ?? [],
+      this.options.slashArguments,
+    );
   }
 
   private insertSelectedCompletion(): boolean {
