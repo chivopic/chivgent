@@ -14,19 +14,19 @@ import { DEFAULT_CONTEXT_WINDOW } from "./context/context-manager.js";
 import type { ShellBackend } from "./shell/factory.js";
 import { parsePermissionMode, type PermissionMode } from "./permissions.js";
 import { parseBackendURL } from "./websearch/backend.js";
+import {
+  DEFAULT_MAX_TURNS,
+  DEFAULT_WRITE_MAX_TURNS,
+  MAX_MAX_TURNS,
+  resolveEffectiveMaxTurns,
+} from "./turn-limits.js";
+
+export { DEFAULT_MAX_TURNS, DEFAULT_WRITE_MAX_TURNS, resolveEffectiveMaxTurns };
 
 /** A Provider id known to the registry. */
 export type Provider = string;
 
-export const DEFAULT_MAX_TURNS = 8;
-/**
- * Editing costs turns that reading does not: the model reads, edits, then
- * re-reads to confirm. Eight turns runs out mid-change, so enabling writes or
- * a shell raises the default unless --max-turns says otherwise.
- */
-export const DEFAULT_WRITE_MAX_TURNS = 16;
 const MIN_CONTEXT_WINDOW = 1_000;
-const MAX_MAX_TURNS = 100;
 
 /**
  * Provider-specific variables are declared by each Provider definition rather
@@ -42,6 +42,8 @@ export interface CliOptions {
   readonly model?: string;
   readonly baseURL?: string;
   readonly maxTurns: number;
+  /** The user supplied --max-turns, so runtime policy promotion must keep it. */
+  readonly explicitMaxTurns?: boolean;
   readonly stream: boolean;
   readonly quiet: boolean;
   /** Write the run as JSON lines instead of rendering it for a terminal. */
@@ -282,6 +284,7 @@ export function parseCliArgs(
       (allowWrites || allowShell || permissionMode !== undefined) && !maxTurnsExplicit
         ? DEFAULT_WRITE_MAX_TURNS
         : maxTurns,
+    ...(maxTurnsExplicit ? { explicitMaxTurns: true } : {}),
     stream,
     quiet,
     json,
@@ -335,7 +338,7 @@ Options:
   --provider NAME  ${registry.ids().join(", ")} (default: openai)
   --model MODEL    Provider model override
   --api-key KEY    API key for this run; prefer an environment variable
-  --max-turns N    Tool-calling turn limit (default: ${DEFAULT_MAX_TURNS}, ${DEFAULT_WRITE_MAX_TURNS} with --allow-writes or --allow-shell)
+  --max-turns N    Tool-calling turn limit (default: ${DEFAULT_MAX_TURNS}, ${DEFAULT_WRITE_MAX_TURNS} with interactive/write/shell modes)
   --no-stream      Wait for the full answer instead of streaming tokens
   --tui            Explicitly request the rich interface (default in local TTY sessions)
   --simple         Use the simple append-only interface

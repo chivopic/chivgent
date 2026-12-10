@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { parseCliArgs } from "../src/cli-options.js";
+import { DEFAULT_MAX_TURNS, DEFAULT_WRITE_MAX_TURNS, parseCliArgs } from "../src/cli-options.js";
 import { createLocalSession } from "../src/cli-runtime.js";
 import { PermissionPolicy } from "../src/permissions.js";
 import { WEB_SEARCH_SYSTEM_PROMPT, WRITE_SYSTEM_PROMPT } from "../src/prompts.js";
@@ -412,5 +412,29 @@ describe("local CLI session setup", () => {
       { role: "user", content: "latest user" },
       { role: "user", content: "new user" },
     ]);
+  });
+
+  it("uses the higher turn budget when a local permission policy is active unless --max-turns was explicit", async () => {
+    const startMaxTurns = async (argv: readonly string[], policy?: PermissionPolicy): Promise<number | undefined> => {
+      const llm = new FakeLLMClient([assistant("Done")]);
+      const session = createLocalSession({
+        options: parseCliArgs(argv, {}),
+        cwd: "/workspace",
+        llm,
+        ...(policy === undefined ? {} : { permissionPolicy: policy }),
+        restored: { resumed: false },
+      });
+      let seen: number | undefined;
+      session.subscribe((event) => {
+        if (event.type === "agent_start") seen = event.maxTurns;
+      });
+      await session.prompt("Hello");
+      return seen;
+    };
+
+    expect(await startMaxTurns([])).toBe(DEFAULT_MAX_TURNS);
+    expect(await startMaxTurns([], new PermissionPolicy("ask-first"))).toBe(DEFAULT_WRITE_MAX_TURNS);
+    expect(await startMaxTurns(["--max-turns", String(DEFAULT_MAX_TURNS)], new PermissionPolicy("ask-first"))).toBe(DEFAULT_MAX_TURNS);
+    expect(await startMaxTurns(["--max-turns", "3"], new PermissionPolicy("ask-first"))).toBe(3);
   });
 });

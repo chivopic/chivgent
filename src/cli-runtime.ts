@@ -1,5 +1,6 @@
 import type { AgentOptions } from "./agent.js";
 import type { CliOptions } from "./cli-options.js";
+import { resolveEffectiveMaxTurns } from "./turn-limits.js";
 import { ContextManager } from "./context/context-manager.js";
 import { Compactor } from "./context/compaction.js";
 import { ScopedProjectInstructions } from "./context/project-instructions.js";
@@ -110,7 +111,7 @@ export function createLocalSession(config: LocalSessionConfig): AgentSession {
       ] : []),
       modelSelectionPrompt(config.modelSelection?.() ?? options),
     ].join("\n"),
-    maxTurns: options.maxTurns,
+    maxTurns: resolveEffectiveMaxTurns(options, config.permissionPolicy?.mode),
     llm,
     tools: [
       new ListFilesTool(),

@@ -168,6 +168,13 @@ or a TUI are others.
 `LLMClient.stream` is optional. When a Provider does not implement it, the Agent
 falls back to `complete` and the same events are emitted without deltas.
 
+Each run is bounded by `maxTurns` (`src/cli-options.ts`, `src/cli-runtime.ts`,
+`src/runtime/desktop-runtime.ts`). Read-only runs default to `20` turns; runs
+with writes, shell access, or an active process-local permission policy
+(including default local rich TUI sessions and Desktop policy modes) default to
+`40` turns. An explicit `--max-turns` value (`1`–`200`) always wins over these
+defaults. Eval tasks keep their own per-task `maxTurns` budgets (`src/evals/task.ts`).
+
 ### OpenAI-compatible Providers
 
 Compatible Providers reuse the official `openai` npm package by changing
