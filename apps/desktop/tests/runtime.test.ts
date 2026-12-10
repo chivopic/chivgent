@@ -2,12 +2,12 @@ import { mkdtempSync, mkdirSync, realpathSync, readdirSync, rmSync, symlinkSync,
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_MAX_TURNS, DEFAULT_WRITE_MAX_TURNS } from "@chivgent/cli-options.ts";
 import { createDesktopSession } from "@chivgent/runtime/desktop-runtime.ts";
 import type { LLMRequest } from "@chivgent/llm.ts";
 import { HostService, type HostServiceOptions } from "../src/host/service.js";
-import type { HostToMain, StartRequest } from "../src/protocol/messages.js";
+import { isHostToMain, type HostToMain, type StartRequest } from "../src/protocol/messages.js";
 
 const temporaryRoots: string[] = [];
 afterEach(() => {
@@ -308,6 +308,101 @@ describe("desktop real runtime", () => {
     expect(readdirSync(cwd)).toEqual([]);
   });
 
+  it("registers automatic DeepSeek search, sends the UTC date, and returns results to the desktop model", async () => {
+    const cwd = temporaryProject();
+    const query = "today's launch schedule";
+    const resultTitle = "Fixture launch schedule";
+    const fakeSearch = vi.fn<typeof fetch>(async () => Response.json({
+      results: [{ title: resultTitle, url: "https://launch.example.test/", snippet: "Launch fixture." }],
+    }));
+    const requests: LLMRequest[] = [];
+    vi.stubGlobal("fetch", fakeSearch);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-10T23:45:00Z"));
+    try {
+      const { session } = await createDesktopSession({
+        cwd, provider: "deepseek", baseURL: "https://api.deepseek.com/", permissionMode: "ask-first",
+        environment: { DEEPSEEK_API_KEY: "fixture-deepseek-key" }, authFile: join(cwd, "absent-auth.json"),
+        createClient: () => ({ async complete(request) {
+          requests.push({ ...request, messages: structuredClone(request.messages) });
+          const toolCalls = requests.length === 1 ? [{ id: "search-1", name: "web_search", arguments: { query } }] : [];
+          return { message: { role: "assistant", content: toolCalls.length === 0 ? "Search complete." : "", toolCalls } };
+        } }),
+      });
+      try {
+        expect(session.toolNames).toContain("web_search");
+        expect(session.toolNames).not.toContain("bash");
+        await session.prompt("Find today's launch schedule.");
+
+        expect(requests).toHaveLength(2);
+        expect(requests[0]?.tools.map(({ name }) => name)).toContain("web_search");
+        for (const request of requests) {
+          expect(request.systemPrompt).toContain("Current date (UTC): 2026-12-10");
+        }
+        expect(fakeSearch).toHaveBeenCalledTimes(1);
+        const [url, init] = fakeSearch.mock.calls[0]!;
+        expect(String(url)).toBe("https://api.deepseek.com/v1/tools/search");
+        expect(init).toMatchObject({
+          method: "POST", redirect: "error", headers: { authorization: "Bearer fixture-deepseek-key" },
+        });
+        expect(JSON.parse(String(init?.body))).toEqual({ query, count: 5 });
+        expect(requests[1]?.messages).toContainEqual(expect.objectContaining({
+          role: "tool", toolName: "web_search", content: expect.stringContaining(resultTitle),
+        }));
+      } finally {
+        await session.close();
+      }
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each([
+    { provider: "deepseek", baseURL: undefined, webSearch: true },
+    { provider: "deepseek", baseURL: "http://127.0.0.1:1/v1", webSearch: false },
+    { provider: "deepseek", baseURL: "https://api.deepseek.com/v1", webSearch: false },
+    { provider: "openai", baseURL: undefined, webSearch: false },
+    { provider: "openai-compatible", baseURL: "https://api.deepseek.com", webSearch: false },
+  ])("reports search availability for $provider at $baseURL", async ({ provider, baseURL, webSearch }) => {
+    const cwd = temporaryProject();
+    const messages: HostToMain[] = [];
+    const requests: LLMRequest[] = [];
+    const service = new HostService({
+      send: (event) => messages.push(event),
+      createAgent: () => { throw new Error("Expected a real desktop session"); },
+      createSession: (project, selectedProvider, model) => createDesktopSession({
+        cwd: project, provider: selectedProvider, model, baseURL, desktopApiKey: "fixture-key",
+        environment: {}, authFile: join(cwd, "absent-auth.json"),
+        createClient: () => ({ async complete(request) {
+          requests.push(request);
+          return { message: { role: "assistant", content: "ok", toolCalls: [] } };
+        } }),
+      }),
+    });
+    try {
+      await select(service, messages, cwd);
+      service.handle({ type: "start", requestId: "search-config", prompt: "hello", provider, model: "fixture-model" });
+      await until(() => messages.some((entry) => entry.type === "event" && entry.event.type === "agent_end"));
+      const runtime = messages.find((entry) => entry.type === "runtime-config");
+      expect(runtime).toMatchObject({ type: "runtime-config", provider, model: "fixture-model" });
+      expect(isHostToMain(runtime)).toBe(true);
+      expect(runtime?.webSearch ?? false).toBe(webSearch);
+      expect((requests[0]?.tools.map(({ name }) => name) ?? []).includes("web_search")).toBe(webSearch);
+      expect(requests[0]?.systemPrompt.includes("Current date (UTC): ")).toBe(webSearch);
+    } finally {
+      await service.shutdown();
+    }
+  });
+
+  it("accepts only a boolean web search flag in runtime-config", () => {
+    const config = { type: "runtime-config", provider: "deepseek", model: "fixture-model" };
+    expect(isHostToMain(config)).toBe(true);
+    expect(isHostToMain({ ...config, webSearch: true })).toBe(true);
+    expect(isHostToMain({ ...config, webSearch: false })).toBe(true);
+    expect(isHostToMain({ ...config, webSearch: "true" })).toBe(false);
+  });
+
   it("uses a saved desktop profile for an isolated OpenAI-compatible request", async () => {
     const cwd = temporaryProject();
     let selected: { apiKey: string; baseURL?: string } | undefined;
@@ -340,11 +435,13 @@ describe("desktop real runtime", () => {
 
   it("sends the selected desktop compatible profile to a localhost fake Provider", async () => {
     const cwd = temporaryProject();
-    let received: { authorization?: string; url?: string; model?: string } = {};
+    let received: { authorization?: string; url?: string; model?: string; tools?: string[] } = {};
     const server = createServer(async (request, response) => {
       let raw = "";
       for await (const chunk of request) raw += chunk;
-      received = { authorization: request.headers.authorization, url: request.url, model: JSON.parse(raw).model };
+      const body: { model: string; tools: { function: { name: string } }[] } = JSON.parse(raw);
+      received = { authorization: request.headers.authorization, url: request.url, model: body.model,
+        tools: body.tools.map(({ function: { name } }) => name).sort() };
       response.writeHead(200, { "content-type": "text/event-stream" });
       response.end(`data: ${JSON.stringify({ id: "fake", object: "chat.completion.chunk", created: 1, model: "local-model", choices: [{ index: 0, delta: { role: "assistant", content: "local response" }, finish_reason: null }] })}\n\ndata: ${JSON.stringify({ id: "fake", object: "chat.completion.chunk", created: 1, model: "local-model", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`);
     });
@@ -355,7 +452,10 @@ describe("desktop real runtime", () => {
       const endpoint = `http://127.0.0.1:${address.port}/v1`;
       const result = await createDesktopSession({ cwd, provider: "openai-compatible", model: "desktop-model", desktopApiKey: "fake-desktop-key", baseURL: endpoint, environment: {}, authFile: join(cwd, "absent-auth.json") });
       await result.session.prompt("hello", { signal: new AbortController().signal });
-      expect(received).toEqual({ authorization: "Bearer fake-desktop-key", url: "/v1/chat/completions", model: "desktop-model" });
+      expect(received).toEqual({
+        authorization: "Bearer fake-desktop-key", url: "/v1/chat/completions", model: "desktop-model",
+        tools: ["list_files", "question", "read_file", "search_text", "update_plan"],
+      });
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

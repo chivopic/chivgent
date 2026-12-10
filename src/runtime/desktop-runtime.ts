@@ -6,6 +6,7 @@ import { CredentialResolver } from "../auth/credentials.js";
 import { EnvCredentialSource } from "../auth/env-credentials.js";
 import { FileCredentialSource, defaultAuthFile } from "../auth/file-credentials.js";
 import { RetryingLLMClient } from "../retry.js";
+import { createAutomaticWebSearchBackend } from "../providers/automatic-web-search.js";
 import { defaultProviderRegistry } from "../providers/registry.js";
 import { RuntimeCredentialSource } from "../auth/runtime-credentials.js";
 import type { Message } from "../messages.js";
@@ -67,6 +68,7 @@ export async function resolveDesktopProvider(config: DesktopProviderOptions) {
 
 export async function createDesktopSession(config: DesktopRuntimeConfig) {
   const { provider, definition, credential, model, baseURL } = await resolveDesktopProvider(config);
+  const webSearchBackend = createAutomaticWebSearchBackend(provider, baseURL, credential.apiKey);
   const llm = new RetryingLLMClient(config.createClient === undefined
     ? definition.createClient({ apiKey: credential.apiKey, model, ...(baseURL === undefined ? {} : { baseURL }) })
     : config.createClient({ apiKey: credential.apiKey, model, ...(baseURL === undefined ? {} : { baseURL }) }));
@@ -81,6 +83,7 @@ export async function createDesktopSession(config: DesktopRuntimeConfig) {
   } satisfies CliOptions;
   const session = createLocalSession({
     options, cwd: config.cwd, llm,
+    ...(webSearchBackend === undefined ? {} : { automaticWebSearch: () => webSearchBackend }),
     ...(config.permissionMode === undefined || config.permissionMode === "read-only" ? {} : {
       permissionPolicy: new PermissionPolicy(config.permissionMode, config.approval),
       allowShellForPolicy: false,
@@ -88,7 +91,7 @@ export async function createDesktopSession(config: DesktopRuntimeConfig) {
     restored: { resumed: false, messages: config.messages,
       ...(config.compaction === undefined ? {} : { compaction: config.compaction }) },
   });
-  return { session, provider, model, baseURL };
+  return { session, provider, model, baseURL, webSearch: session.toolNames.includes("web_search") };
 }
 
 function first(environment: NodeJS.ProcessEnv, keys: readonly string[]): string | undefined {

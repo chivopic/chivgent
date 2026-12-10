@@ -8,8 +8,7 @@ import { defaultAuthFile, FileCredentialSource } from "../auth/file-credentials.
 import { refreshSavedOAuthCredential } from "../auth/oauth.js";
 import { OAuthRefreshingLLMClient } from "./oauth-client.js";
 import type { ConfiguredLLMClient } from "./deferred-client.js";
-import { DEEPSEEK_BASE_URL } from "./deepseek.js";
-import { DeepSeekSearchBackend } from "../websearch/backend.js";
+import { createAutomaticWebSearchBackend } from "./automatic-web-search.js";
 
 /** Returns the configured client, or the message explaining what is missing. */
 export async function createConfiguredClient(
@@ -66,10 +65,9 @@ export async function createConfiguredClient(
       );
     },
   });
-  if (definition.id === "deepseek" && (options.baseURL ?? DEEPSEEK_BASE_URL).replace(/\/$/, "") === DEEPSEEK_BASE_URL) {
-    return Object.assign(retryingClient, {
-      webSearchBackend: new DeepSeekSearchBackend({ apiKey: credential.apiKey }),
-    });
+  const webSearchBackend = createAutomaticWebSearchBackend(definition.id, options.baseURL, credential.apiKey);
+  if (webSearchBackend !== undefined) {
+    return Object.assign(retryingClient, { webSearchBackend });
   }
   return retryingClient;
 }

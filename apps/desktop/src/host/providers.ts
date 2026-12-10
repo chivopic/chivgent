@@ -1,4 +1,5 @@
 import { DEEPSEEK_BASE_URL } from "@chivgent/providers/deepseek.ts";
+import { supportsAutomaticWebSearch } from "@chivgent/providers/automatic-web-search.ts";
 import { defaultProviderRegistry } from "@chivgent/providers/registry.ts";
 import { DesktopProviderNotConfigured, resolveDesktopProvider } from "@chivgent/runtime/desktop-runtime.ts";
 import type { IpcFailure } from "../protocol/messages.js";
@@ -17,11 +18,11 @@ export async function readProviderAvailability(config: DesktopProviderConfig, en
     try {
       if (configLoadFailed) throw new Error("Unable to read desktop provider config.");
       const profile = await profileMap?.get(provider);
-      await resolveDesktopProvider({
+      const resolved = await resolveDesktopProvider({
         provider, environment, model: profile?.model, baseURL: profile?.baseURL,
         desktopApiKey: profile?.apiKey, importedDeepSeekKey: profile?.encrypted ? profile.apiKey : undefined,
       });
-      return { provider, imported: profile?.encrypted === true };
+      return { provider, imported: profile?.encrypted === true, webSearch: supportsAutomaticWebSearch(provider, resolved.baseURL) };
     } catch (error) {
       return { unreadable: !(error instanceof DesktopProviderNotConfigured) };
     }
@@ -30,6 +31,7 @@ export async function readProviderAvailability(config: DesktopProviderConfig, en
   const preferred = environment.CHIVGENT_PROVIDER ?? providers.find(({ imported }) => imported)?.provider ?? defaultProvider;
   return {
     readyProviders,
+    webSearchProviders: providers.flatMap(({ provider, webSearch }) => provider !== undefined && webSearch ? [provider] : []),
     defaultProvider: readyProviders.includes(preferred) ? preferred : readyProviders[0] ?? defaultProvider,
     warning: providers.some(({ unreadable }) => unreadable),
   };

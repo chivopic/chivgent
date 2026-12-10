@@ -6,7 +6,7 @@ import { isNearBottom } from "./scroll.js";
 import { SessionUiStateStore } from "./session-ui-state.js";
 import { createStreamBatcher, type StreamBatcher } from "./stream-batcher.js";
 import { applyTheme, readInitialTheme, type ThemeMode } from "./theme.js";
-import { MAX_API_KEY_LENGTH, MAX_MODEL_LENGTH, MAX_PROMPT_LENGTH, MAX_SESSION_TITLE_LENGTH, type ApprovalMessage, type HostStatus, type HostToMain, type IpcResult, type SessionSnapshot, type SessionSummary } from "../protocol/messages.js";
+import { MAX_API_KEY_LENGTH, MAX_MODEL_LENGTH, MAX_PROMPT_LENGTH, MAX_SESSION_TITLE_LENGTH, type ApprovalMessage, type HostStatus, type HostToMain, type IpcResult, type RuntimeConfigMessage, type SessionSnapshot, type SessionSummary } from "../protocol/messages.js";
 import leafMark from "./assets/chivgent-leaf-mark.png";
 
 interface DesktopApi {
@@ -63,12 +63,13 @@ export function App(): JSX.Element {
   const [showArchived, setShowArchived] = useState(false);
   const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
-  const [runtimeConfig, setRuntimeConfig] = useState<{ provider: string; model: string; endpoint?: string } | null>(null);
+  const [runtimeConfig, setRuntimeConfig] = useState<RuntimeConfigMessage | null>(null);
   const [compatibleEndpoint, setCompatibleEndpoint] = useState("");
   const [demoMode, setDemoMode] = useState(false);
   const [provider, setProvider] = useState("openai");
   const [model, setModel] = useState("");
   const [readyProviders, setReadyProviders] = useState<readonly string[] | undefined>();
+  const [webSearchProviders, setWebSearchProviders] = useState<readonly string[]>([]);
   const [setupProvider, setSetupProvider] = useState("");
   const [setupApiKey, setSetupApiKey] = useState("");
   const [connecting, setConnecting] = useState(false);
@@ -183,6 +184,7 @@ export function App(): JSX.Element {
         }
         compatibleBaseURLRef.current = message.compatibleBaseURL ?? "";
         setReadyProviders(message.readyProviders);
+        setWebSearchProviders(message.webSearchProviders ?? []);
         setProviderProfiles(message.providerProfiles ?? []);
         setProviderConfigNotice(message.providerConfigNotice ?? "");
         if (firstInitialization) {
@@ -214,8 +216,7 @@ export function App(): JSX.Element {
           setActiveSessionId(message.activeSessionId);
         }
       } else if (message.type === "runtime-config") {
-        setRuntimeConfig({ provider: message.provider, model: message.model,
-          ...(message.baseURL === undefined ? {} : { endpoint: message.baseURL }) });
+        setRuntimeConfig(message);
       } else if (message.type === "started") {
         // Broadcast can arrive before the invoke ACK; claim this run only
         // when it belongs to the currently pending request.
@@ -635,6 +636,7 @@ export function App(): JSX.Element {
         setModel(profile.model);
         setSetupApiKey("");
         setSetupProvider("");
+        await api.initialize();
       } else {
         setSetupError("无法确认 DeepSeek 是否已连接，请重试。");
       }
@@ -647,6 +649,9 @@ export function App(): JSX.Element {
   }
 
   const running = state.phase === "running";
+  const webSearchActive = state.host.phase === "ready" && (running && runtimeConfig?.provider === provider
+    ? runtimeConfig.webSearch === true
+    : webSearchProviders.includes(provider));
   const label = phaseLabel(state.phase, state.host);
   const showSetup = !demoMode && readyProviders !== undefined && (
     provider === "deepseek" ? !readyProviders.includes(provider) : readyProviders.length === 0 && model.trim().length === 0
@@ -958,7 +963,7 @@ export function App(): JSX.Element {
               <button type="button" className="secondary-action" disabled={running || connecting || (apiKey.trim().length === 0 && !providerProfiles.some((item) => item.provider === provider))} onClick={() => void saveProviderProfile()}>保存 Provider 配置</button>
               {providerConfigNotice && <p role="alert" data-testid="provider-config-notice">{providerConfigNotice}</p>}
               {profileStatus && <p role="status" data-testid="provider-config-status">{profileStatus}</p>}
-              {runtimeConfig && <div className="detail-block" data-testid="runtime-config"><span className="detail-label">{running ? "当前运行的有效配置" : "最近一次运行的有效配置"}</span><code className="path-value">{runtimeConfig.provider} · {runtimeConfig.model}{runtimeConfig.endpoint ? ` · ${runtimeConfig.endpoint}` : ""}</code></div>}
+              {runtimeConfig && <div className="detail-block" data-testid="runtime-config"><span className="detail-label">{running ? "当前运行的有效配置" : "最近一次运行的有效配置"}</span><code className="path-value">{runtimeConfig.provider} · {runtimeConfig.model}{runtimeConfig.baseURL ? ` · ${runtimeConfig.baseURL}` : ""}</code></div>}
             </div>
             <div className="dialog-actions"><button type="button" className="secondary-action" onClick={() => detailsDialogRef.current?.close()}>完成</button></div>
           </>}
@@ -1077,6 +1082,7 @@ export function App(): JSX.Element {
                 <span className="meta-model">{activeModelDisplay}</span>
               </button>
               <span className={`meta-perm perm-${permissionMode}`} title="当前运行权限模式">{permissionDisplay}</span>
+              {webSearchActive && <span className="meta-web-search" title="当前模型可自动使用 DeepSeek Search">联网搜索</span>}
               {draft.length > 24_000 && draft.length <= MAX_PROMPT_LENGTH && (
                 <span className="meta-count">{draft.length.toLocaleString()} / {MAX_PROMPT_LENGTH.toLocaleString()}</span>
               )}

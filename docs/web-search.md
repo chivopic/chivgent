@@ -1,10 +1,12 @@
 # Web search
 
-`web_search` lets the Agent look up current information. Launch `chivgent`
-normally and use a signed-in DeepSeek model on its official endpoint. The
-Agent can search as needed without asking you to approve each query. The same
-behavior applies when you switch to DeepSeek in a local session. Pass
-`--no-web-search` to disable automatic search for the process.
+`web_search` lets the Agent look up current information. In the CLI and
+[Desktop](desktop-architecture.md#4-用户旅程与界面结构), selecting a signed-in
+DeepSeek model on the official endpoint (`https://api.deepseek.com`) enables
+automatic search. The Agent can search as needed without asking you to approve
+each query. Custom DeepSeek endpoints and other providers leave automatic
+search unavailable. In the CLI, pass `--no-web-search` to disable
+automatic search for the process.
 
 Use `--web-search` to select a backend explicitly, including when serving
 sessions. Add `--approve-web-search` to approve queries to that backend for
@@ -100,6 +102,9 @@ normalization and bounds, denial without network, cancellation, timeout, HTTP
 attempt. `tests/permissions.test.ts` covers the approval context, and
 `tests/cli-options.test.ts`, `tests/cli-runtime.test.ts`, and
 `tests/cli-ui-wiring.test.ts` cover the flag, registration, and CLI wiring.
+[Desktop runtime tests](../apps/desktop/tests/runtime.test.ts) cover tool
+registration, the UTC date prompt, search dispatch through a fake transport, and
+the host's search availability flag.
 
 Run the [web search evaluation](evals.md#web-search) to compare factual answers,
 retrieved evidence, and citation support through the CLI.

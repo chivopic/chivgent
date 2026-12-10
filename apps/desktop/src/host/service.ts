@@ -97,6 +97,7 @@ export interface RuntimeSessionResult {
   readonly provider: string;
   readonly model: string;
   readonly baseURL?: string;
+  readonly webSearch?: boolean;
 }
 
 export type SessionFactory = (
@@ -247,7 +248,7 @@ export class HostService {
     this.sendInitialization(requestId, status);
   }
 
-  private sendInitialization(requestId: string, status?: { defaultProvider: string; readyProviders: readonly string[]; warning: boolean }): void {
+  private sendInitialization(requestId: string, status?: Awaited<ReturnType<typeof readProviderAvailability>>): void {
     const profiles = this.providerConfig?.statusSync();
     const notice = profiles?.notice ?? (status?.warning ? "部分模型配置无法读取，请检查本地凭证。" : undefined);
     const snapshot = this.snapshot();
@@ -258,7 +259,7 @@ export class HostService {
       hostInstanceId: this.instanceId,
       capabilities: [...HOST_CAPABILITIES, this.createSession === undefined ? "demo-agent" : "real-agent"],
       defaultProvider: status?.defaultProvider ?? this.defaultProvider,
-      ...(status === undefined ? {} : { readyProviders: status.readyProviders }),
+      ...(status === undefined ? {} : { readyProviders: status.readyProviders, webSearchProviders: status.webSearchProviders }),
       ...(this.compatibleBaseURL === undefined ? {} : { compatibleBaseURL: this.compatibleBaseURL }),
       ...(profiles === undefined ? {} : { providerProfiles: profiles.profiles }),
       ...(notice === undefined ? {} : { providerConfigNotice: notice }),
@@ -523,7 +524,8 @@ export class HostService {
           this.sessionConfigKey = configKey;
           const baseURL = safeEndpoint(this.session.baseURL);
           this.send({ type: "runtime-config", provider: this.session.provider, model: this.session.model,
-            ...(baseURL === undefined ? {} : { baseURL }) });
+            ...(baseURL === undefined ? {} : { baseURL }),
+            ...(this.session.webSearch ? { webSearch: true } : {}) });
         }
         if (controller.signal.aborted) {
           settledStatus = "interrupted";
