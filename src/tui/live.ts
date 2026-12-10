@@ -231,6 +231,9 @@ export function createLiveRegion(options: LiveRegionOptions): LiveRegion {
           parts.push(`${formatTokens(event.usage.usage.totalTokens)} tokens${event.usage.complete ? "" : "+"}`);
         }
         options.stream.write(`${fitLine(parts.join(" · "), options.width() - 1)}\n`);
+        if (event.status === "max_turns") {
+          options.stream.write(`${fitLine("Send a follow-up message to continue, or restart with --max-turns N.", Math.max(1, options.width() - 1))}\n`);
+        }
         if (event.error !== undefined) {
           options.stream.write(`${terminalText(event.error)}\n`);
         }

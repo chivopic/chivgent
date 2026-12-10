@@ -168,12 +168,24 @@ or a TUI are others.
 `LLMClient.stream` is optional. When a Provider does not implement it, the Agent
 falls back to `complete` and the same events are emitted without deltas.
 
-Each run is bounded by `maxTurns` (`src/cli-options.ts`, `src/cli-runtime.ts`,
-`src/runtime/desktop-runtime.ts`). Read-only runs default to `20` turns; runs
-with writes, shell access, or an active process-local permission policy
-(including default local rich TUI sessions and Desktop policy modes) default to
-`40` turns. An explicit `--max-turns` value (`1`–`200`) always wins over these
-defaults. Eval tasks keep their own per-task `maxTurns` budgets (`src/evals/task.ts`).
+Each run is bounded by `maxTurns` (`src/turn-limits.ts`, `src/cli-options.ts`,
+`src/cli-runtime.ts`, `src/runtime/desktop-runtime.ts`). Read-only runs default
+to `20` turns; runs with writes, shell access, or an active process-local
+permission policy (including default local rich TUI sessions and Desktop policy
+modes) default to `40` turns. An explicit `--max-turns` value (`1`–`200`) always
+wins over these defaults. Eval tasks keep their own per-task `maxTurns` budgets
+(`src/evals/task.ts`).
+
+When `finalizeOnMaxTurns` is enabled (used by local CLI, TUI, served, and
+Desktop sessions via `src/cli-runtime.ts`), a run whose final allowed turn
+still ends in tool calls performs one bounded tool-free synthesis request
+(`tools: []`, emitted on `turn = maxTurns + 1`) before ending with
+`status: "max_turns"` and `turnCount = maxTurns`. Any stray tool calls in that
+wrap-up response are discarded so the transcript stays replayable; non-abort
+wrap-up errors fall back cleanly to `max_turns` without losing completed turns,
+while cancellation returns `aborted`. Non-interactive CLI exit code `2` and
+eval runs (`finalizeOnMaxTurns` off by default in `src/evals/runner.ts`) keep
+their existing `max_turns` contract.
 
 ### OpenAI-compatible Providers
 

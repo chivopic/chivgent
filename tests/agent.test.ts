@@ -280,6 +280,121 @@ describe("Agent", () => {
     expect(llm.requests).toHaveLength(2);
   });
 
+  it("synthesizes a tool-free wrap-up summary when finalizeOnMaxTurns is enabled", async () => {
+    const call = (id: string) =>
+      assistant("", [{ id, name: "read_file", arguments: { path: "a.ts" } }]);
+    const llm = new FakeLLMClient([
+      call("call-1"),
+      call("call-2"),
+      assistant("Found A and B; C remains to inspect."),
+    ]);
+    const read = tool("read_file", async () => ({ content: "file data", isError: false }));
+    const events: AgentEvent[] = [];
+    const agent = new Agent({
+      systemPrompt: "You are helpful.",
+      maxTurns: 2,
+      finalizeOnMaxTurns: true,
+      llm,
+      tools: [read],
+      workspace,
+      onEvent: (event) => events.push(event),
+    });
+
+    const result = await agent.run("Investigate A, B, and C");
+
+    expect(result.status).toBe("max_turns");
+    if (result.status !== "max_turns") throw new Error("Expected max_turns");
+    expect(result.turnCount).toBe(2);
+    expect(result.finalMessage).toEqual({
+      role: "assistant",
+      content: "Found A and B; C remains to inspect.",
+      toolCalls: [],
+    });
+    expect(llm.requests).toHaveLength(3);
+    expect(llm.requests[2]?.tools).toEqual([]);
+    expect(llm.requests[2]?.systemPrompt).toContain("turn limit");
+    expect(result.messages.at(-1)).toEqual(result.finalMessage);
+    const wrapUpEnd = events.filter((event) => event.type === "message_end").at(-1);
+    expect(wrapUpEnd).toMatchObject({ type: "message_end", turn: 3 });
+  });
+
+  it("ignores stray tool calls during wrap-up and falls back cleanly on wrap-up error or abort", async () => {
+    const call = (id: string) =>
+      assistant("", [{ id, name: "read_file", arguments: { path: "a.ts" } }]);
+    let executions = 0;
+    const read = tool("read_file", async () => {
+      executions += 1;
+      return { content: "ok", isError: false };
+    });
+
+    // Stray tool call returned despite tools: [] must never execute or dangle in history.
+    const strayLlm = new FakeLLMClient([
+      call("c1"),
+      assistant("Partial summary.", [{ id: "stray-call", name: "read_file", arguments: { path: "b.ts" } }]),
+    ]);
+    const strayResult = await new Agent({
+      systemPrompt: "You are helpful.",
+      maxTurns: 1,
+      finalizeOnMaxTurns: true,
+      llm: strayLlm,
+      tools: [read],
+      workspace,
+    }).run("Question");
+
+    expect(executions).toBe(1);
+    expect(strayResult.status).toBe("max_turns");
+    if (strayResult.status !== "max_turns") throw new Error("Expected max_turns");
+    expect(strayResult.finalMessage).toEqual({ role: "assistant", content: "Partial summary.", toolCalls: [] });
+    expect(strayResult.messages.at(-1)).toEqual({ role: "assistant", content: "Partial summary.", toolCalls: [] });
+
+    // Non-abort error during wrap-up must not crash a completed max_turns run.
+    let step = 0;
+    const failingWrapUpLlm = {
+      async complete() {
+        step += 1;
+        if (step === 1) return call("c1");
+        throw new Error("temporary provider hiccup");
+      },
+    };
+    const errorResult = await new Agent({
+      systemPrompt: "You are helpful.",
+      maxTurns: 1,
+      finalizeOnMaxTurns: true,
+      llm: failingWrapUpLlm,
+      tools: [read],
+      workspace,
+    }).run("Question");
+
+    expect(errorResult.status).toBe("max_turns");
+    if (errorResult.status !== "max_turns") throw new Error("Expected max_turns");
+    expect(errorResult.finalMessage).toBeUndefined();
+    expect(errorResult.messages.at(-1)?.role).toBe("tool");
+
+    // Aborting during wrap-up must report aborted, not max_turns.
+    const controller = new AbortController();
+    let abortStep = 0;
+    const abortingWrapUpLlm = {
+      async complete() {
+        abortStep += 1;
+        if (abortStep === 1) return call("c1");
+        controller.abort();
+        const error = new Error("Aborted");
+        error.name = "AbortError";
+        throw error;
+      },
+    };
+    const aborted = await new Agent({
+      systemPrompt: "You are helpful.",
+      maxTurns: 1,
+      finalizeOnMaxTurns: true,
+      llm: abortingWrapUpLlm,
+      tools: [read],
+      workspace,
+    }).run("Question", { signal: controller.signal });
+
+    expect(aborted.status).toBe("aborted");
+  });
+
   it("rejects duplicate tool names during construction", () => {
     const same = tool("same", async () => ({ content: "", isError: false }));
 

@@ -26,6 +26,11 @@ export interface AgentOptions {
   /** A callback supplies current host configuration after a provider switch. */
   readonly systemPrompt: string | (() => string);
   readonly maxTurns: number;
+  /**
+   * When true and the final allowed turn still ends in tool calls, perform one
+   * bounded tool-free synthesis turn before returning `status: "max_turns"`.
+   */
+  readonly finalizeOnMaxTurns?: boolean;
   readonly llm: LLMClient;
   readonly tools: readonly Tool[];
   readonly workspace: Workspace;
@@ -70,7 +75,15 @@ export type AgentRunResult =
       readonly compaction?: AppliedCompaction;
     }
   | {
-      readonly status: "max_turns" | "aborted";
+      readonly status: "max_turns";
+      readonly finalMessage?: AssistantMessage;
+      readonly messages: readonly Message[];
+      readonly turnCount: number;
+      readonly usage?: UsageTotal;
+      readonly compaction?: AppliedCompaction;
+    }
+  | {
+      readonly status: "aborted";
       readonly messages: readonly Message[];
       readonly turnCount: number;
       readonly usage?: UsageTotal;
@@ -101,6 +114,7 @@ export class AgentProtocolError extends Error {
 export class Agent {
   private readonly systemPrompt: AgentOptions["systemPrompt"];
   private readonly maxTurns: number;
+  private readonly finalizeOnMaxTurns: boolean;
   private readonly llm: LLMClient;
   private readonly registry: ReadonlyMap<string, Tool>;
   private readonly toolDefinitions: readonly ToolDefinition[];
@@ -120,6 +134,7 @@ export class Agent {
 
     this.systemPrompt = options.systemPrompt;
     this.maxTurns = options.maxTurns;
+    this.finalizeOnMaxTurns = options.finalizeOnMaxTurns === true;
     this.llm = options.llm;
     this.workspace = options.workspace;
     this.registry = createToolRegistry(options.tools);
@@ -282,6 +297,76 @@ export class Agent {
       this.emit({ type: "turn_end", turn, message: assistant, toolResults });
     }
 
+    if (this.finalizeOnMaxTurns) {
+      return this.finalizeMaxTurns(state, signal);
+    }
+
+    return {
+      status: "max_turns",
+      messages: snapshotMessages(state.messages),
+      turnCount: state.turnCount,
+      ...(state.usage === undefined ? {} : { usage: state.usage }),
+      ...(state.compaction === undefined ? {} : { compaction: state.compaction }),
+    };
+  }
+
+  private async finalizeMaxTurns(
+    state: RunState,
+    signal: AbortSignal | undefined,
+  ): Promise<AgentRunResult> {
+    if (isAborted(signal)) {
+      return abortedResult(state);
+    }
+
+    const wrapUpTurn = state.turnCount + 1;
+    this.emit({ type: "turn_start", turn: wrapUpTurn });
+    this.emit({ type: "message_start", turn: wrapUpTurn });
+
+    try {
+      const response = await this.requestAssistantMessage(state, wrapUpTurn, signal, true);
+      state.usage = addUsage(state.usage, response.usage);
+      if (isAborted(signal)) {
+        return abortedResult(state);
+      }
+      const content = typeof response.message.content === "string" ? response.message.content : "";
+      if (content.trim().length > 0) {
+        // Wrap-up runs with tools disabled; strip any stray tool calls so the
+        // transcript stays replayable without unanswered tool calls.
+        const summary: AssistantMessage = {
+          role: "assistant",
+          content,
+          toolCalls: [],
+        };
+        state.messages.push(summary);
+        this.emit({
+          type: "message_end",
+          turn: wrapUpTurn,
+          message: summary,
+          ...(response.reportedModel === undefined ? {} : { reportedModel: response.reportedModel }),
+          ...(response.usage === undefined ? {} : { usage: response.usage }),
+        });
+        this.emit({
+          type: "turn_end",
+          turn: wrapUpTurn,
+          message: summary,
+          toolResults: [],
+        });
+        return {
+          status: "max_turns",
+          finalMessage: summary,
+          messages: snapshotMessages(state.messages),
+          turnCount: state.turnCount,
+          ...(state.usage === undefined ? {} : { usage: state.usage }),
+          ...(state.compaction === undefined ? {} : { compaction: state.compaction }),
+        };
+      }
+    } catch (error: unknown) {
+      if (isAbortError(error) || isAborted(signal)) {
+        return abortedResult(state);
+      }
+      // Best-effort wrap-up: keep the completed turns and return max_turns cleanly.
+    }
+
     return {
       status: "max_turns",
       messages: snapshotMessages(state.messages),
@@ -370,6 +455,7 @@ export class Agent {
     state: RunState,
     turn: number,
     signal: AbortSignal | undefined,
+    wrapUp = false,
   ): ReturnType<LLMClient["complete"]> {
     const projectText = await this.projectInstructions?.load(state.messages);
     if (projectText !== state.projectInstructionsText) {
@@ -382,15 +468,18 @@ export class Agent {
     const prefixMessages: readonly Message[] = projectText === undefined
       ? [] : [{ role: "user", content: projectText }];
     const basePrompt = typeof this.systemPrompt === "function" ? this.systemPrompt() : this.systemPrompt;
-    const systemPrompt = state.planMode ? `${basePrompt}\n\n${PLAN_MODE_PROMPT}` : basePrompt;
+    const promptWithPlan = state.planMode ? `${basePrompt}\n\n${PLAN_MODE_PROMPT}` : basePrompt;
+    const systemPrompt = wrapUp ? `${promptWithPlan}\n\n${MAX_TURNS_WRAP_UP_PROMPT}` : promptWithPlan;
     if (systemPrompt !== state.systemPromptText) {
       delete state.continuation;
       state.systemPromptText = systemPrompt;
     }
-    const tools = this.toolDefinitions.filter((definition) => {
-      const tool = this.registry.get(definition.name);
-      return tool?.isAvailable?.() !== false && (!state.planMode || isPlanModeTool(tool));
-    });
+    const tools = wrapUp
+      ? []
+      : this.toolDefinitions.filter((definition) => {
+          const tool = this.registry.get(definition.name);
+          return tool?.isAvailable?.() !== false && (!state.planMode || isPlanModeTool(tool));
+        });
     const messages = await this.buildContext(state, signal, systemPrompt, tools, prefixMessages);
     const modelMessages: readonly Message[] = [...prefixMessages, ...messages];
     const request = {
@@ -639,6 +728,7 @@ export class Agent {
 
 const INTERRUPTED_TOOL_RESULT = "Tool execution interrupted before completion.";
 const PLAN_MODE_PROMPT = `Plan Mode is active. Investigate using available built-in read tools, ask structured requirement questions with question when an answer is needed, then propose a concise plan. Do not modify files or run commands. Use update_plan for a checklist when useful, then wait for the user to turn Plan Mode off with /plan off before carrying out changes.`;
+const MAX_TURNS_WRAP_UP_PROMPT = `The turn limit for this run has been reached. Tools are disabled for this final response; do not attempt to call tools. Summarize concisely in the user's language what you have found or completed so far based on tool results already received, and state clearly what remains incomplete so the user can continue in a follow-up message.`;
 
 /**
  * Ensure every function call has a corresponding output before history is

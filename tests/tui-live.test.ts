@@ -266,6 +266,25 @@ describe("createLiveRegion", () => {
     expect(terminal.written()).toContain("⠋");
   });
 
+  it("shows a continuation hint when a run hits max_turns", () => {
+    const output = recorder();
+    const region = live(output);
+    region.listener(start);
+    output.chunks.length = 0;
+
+    region.listener({
+      type: "agent_end",
+      status: "max_turns",
+      turnCount: 8,
+      messages: [],
+    });
+
+    const rendered = output.written();
+    expect(rendered).toContain("Turn limit reached · 8 turn(s)");
+    expect(rendered).toContain("Send a follow-up message to continue");
+    expect(rendered).toContain("--max-turns");
+  });
+
   it("flushes streamed Markdown tables on turn_end and mid-table cancellation", () => {
     const terminal = recorder();
     const answers = recorder();

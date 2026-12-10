@@ -136,6 +136,20 @@ describe("event renderer", () => {
         { type: "agent_end", status: "max_turns", turnCount: 8, messages: [] },
       ]).stderr,
     ).toBe("Stopped after 8 turns without a final answer.\n");
+
+    expect(
+      render([
+        {
+          type: "agent_end",
+          status: "max_turns",
+          turnCount: 8,
+          messages: [
+            { role: "user", content: "Inspect" },
+            { role: "assistant", content: "Summary so far.", toolCalls: [] },
+          ],
+        },
+      ]).stderr,
+    ).toBe("Stopped after 8 turns (limit reached; summary above). Continue in a follow-up prompt or raise --max-turns.\n");
   });
 
   it("leaves a failed run to the caller that awaited it", () => {
