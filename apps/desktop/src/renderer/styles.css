@@ -150,13 +150,34 @@ button:focus-visible, textarea:focus-visible, input:focus-visible, select:focus-
 .new-task:disabled { opacity: .6; cursor: default; }
 
 .project-path { min-width: 0; margin: 0 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); font-size: 12px; font-weight: 550; }
-.side-block { margin-top: 0; min-width: 228px; }
-.side-block h2 { margin: 0 9px 8px; color: var(--mute); font-size: 11px; font-weight: 550; letter-spacing: .045em; }
+.side-block { margin-top: 0; min-width: 228px; display: flex; flex-direction: column; min-height: 0; }
+.side-block-head { display: flex; align-items: center; justify-content: space-between; margin: 0 9px 8px; }
+.side-block h2 { margin: 0; color: var(--mute); font-size: 11px; font-weight: 550; letter-spacing: .045em; }
+.new-session-btn {
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ink-soft);
+  font-size: 11px;
+  padding: 2px 7px;
+  cursor: pointer;
+  transition: background-color 140ms var(--ease-smooth), border-color 140ms var(--ease-smooth), color 140ms var(--ease-smooth);
+}
+.new-session-btn:not(:disabled):hover { background: var(--surface-elevated); border-color: var(--accent-ring); color: var(--ink); }
+.new-session-btn:disabled { opacity: .5; cursor: default; }
 .side-card, .task { border-radius: 9px; padding: 9px 10px; }
 .side-card { display: flex; align-items: center; gap: 10px; }
 .side-card strong { display: block; font-size: 12px; font-weight: 550; }
-.grow { flex: 1; padding-top: 22px; }
+.grow { flex: 1; padding-top: 22px; overflow: hidden; }
 
+.session-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  overflow-y: auto;
+  min-height: 0;
+  padding-right: 2px;
+}
 .task {
   display: grid;
   grid-template-columns: 8px 1fr;
@@ -165,9 +186,74 @@ button:focus-visible, textarea:focus-visible, input:focus-visible, select:focus-
   background: var(--surface-elevated);
   transition: background-color 160ms var(--ease-smooth);
 }
+.session-item {
+  grid-template-columns: 8px minmax(0, 1fr) auto;
+  align-items: center;
+  background: transparent;
+  padding: 7px 8px;
+}
+.session-item:hover { background: var(--surface-hover); }
+.session-item.current { background: var(--surface-elevated); }
+.session-item.archived { opacity: .72; }
+.session-select-btn {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  text-align: left;
+  color: inherit;
+  cursor: pointer;
+  min-width: 0;
+}
+.session-select-btn:disabled { cursor: default; }
+.session-actions {
+  display: inline-flex;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity 140ms var(--ease-smooth);
+}
+.session-item:hover .session-actions,
+.session-item:focus-within .session-actions { opacity: 1; }
+.session-icon-btn {
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--mute);
+  width: 22px;
+  height: 22px;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}
+.session-icon-btn:not(:disabled):hover { background: var(--surface-hover); color: var(--ink); }
+.session-icon-btn:disabled { opacity: .4; cursor: default; }
+.session-rename-form { min-width: 0; grid-column: 2 / span 2; }
+.session-rename-input {
+  width: 100%;
+  border: 1px solid var(--accent-ring);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12px;
+  padding: 3px 6px;
+  outline: none;
+}
+.archived-section { margin-top: 8px; padding-top: 6px; border-top: 1px solid var(--line); }
+.archived-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 0;
+  background: transparent;
+  color: var(--mute);
+  font-size: 11px;
+  padding: 4px 6px;
+  cursor: pointer;
+}
+.archived-toggle:hover { color: var(--ink); }
 .task .dot { margin-top: 5px; }
+.session-item .dot { margin-top: 0; }
 .task-copy { display: flex; flex-direction: column; min-width: 0; }
-.task-title { font-size: 12px; font-weight: 550; }
+.task-title { font-size: 12px; font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .task-phase { font-size: 10px; color: var(--mute); }
 
 .sidebar-foot {

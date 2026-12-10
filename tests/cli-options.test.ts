@@ -84,8 +84,10 @@ describe("CLI options", () => {
     expect(parseCliArgs(["Question"], {})).toMatchObject({
       stream: true,
       quiet: false,
-      maxTurns: 8,
+      maxTurns: 20,
     });
+    expect(DEFAULT_MAX_TURNS).toBe(20);
+    expect(DEFAULT_WRITE_MAX_TURNS).toBe(40);
   });
 
   it("accepts selectable permission modes and documents them in help", () => {
@@ -105,6 +107,10 @@ describe("CLI options", () => {
 
   it("rejects an out-of-range turn limit", () => {
     expect(() => parseCliArgs(["--max-turns", "0", "Q"], {})).toThrow(
+      "--max-turns",
+    );
+    expect(parseCliArgs(["--max-turns", "200", "Q"], {}).maxTurns).toBe(200);
+    expect(() => parseCliArgs(["--max-turns", "201", "Q"], {})).toThrow(
       "--max-turns",
     );
   });

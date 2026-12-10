@@ -3,6 +3,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { DEFAULT_MAX_TURNS, DEFAULT_WRITE_MAX_TURNS } from "@chivgent/cli-options.ts";
 import { createDesktopSession } from "@chivgent/runtime/desktop-runtime.ts";
 import type { LLMRequest } from "@chivgent/llm.ts";
 import { HostService, type HostServiceOptions } from "../src/host/service.js";
@@ -279,18 +280,21 @@ describe("desktop real runtime", () => {
     await f.service.shutdown();
   });
 
-  it("keeps every accepted request id for the real createSession path", async () => {
+  it("reclaims settled request ids past the 100-request active window without silently re-executing old ids", async () => {
     const f = fixture();
     await select(f.service, f.messages, f.first);
     for (let index = 0; index < 100; index += 1) {
       await run(f.service, f.messages, `request-${index}`, `prompt-${index}`);
     }
-    const calls = f.requests.length;
-    f.service.handle({ type: "start", requestId: "request-100", prompt: "prompt-100", provider: "openai-compatible", model: "fixture-model" });
-    expect(f.messages.at(-1)).toMatchObject({ type: "error", code: "request_log_full" });
+    const callsBeforeOverflow = f.requests.length;
+    await run(f.service, f.messages, "request-100", "prompt-100");
+    expect(f.requests.length).toBeGreaterThan(callsBeforeOverflow);
+    const callsAfterOverflow = f.requests.length;
     f.service.handle({ type: "start", requestId: "request-0", prompt: "prompt-0", provider: "openai-compatible", model: "fixture-model" });
-    expect(f.messages.at(-1)).toMatchObject({ type: "started", requestId: "request-0", replayed: true });
-    expect(f.requests.length).toBe(calls);
+    expect(f.messages.at(-1)).toMatchObject({ type: "error", requestId: "request-0", code: "request_expired" });
+    f.service.handle({ type: "start", requestId: "request-100", prompt: "prompt-100", provider: "openai-compatible", model: "fixture-model" });
+    expect(f.messages.at(-1)).toMatchObject({ type: "started", requestId: "request-100", replayed: true });
+    expect(f.requests.length).toBe(callsAfterOverflow);
     await f.service.shutdown();
   });
 
@@ -512,29 +516,65 @@ describe("desktop real runtime", () => {
     expect(JSON.stringify(messages[0])).not.toContain("secret");
   });
 
-  it("retains real request ids and refuses starts after the 100-request limit", async () => {
+  it("continues accepting starts past 100 settled requests while rejecting reclaimed ids as expired", async () => {
     const first = temporaryProject();
     const messages: HostToMain[] = [];
+    let sessionStarts = 0;
     const service = new HostService({
       send: (message) => messages.push(message),
       createAgent: () => { throw new Error("demo fallback"); },
-      createSession: async () => ({
-        provider: "openai", model: "fixture",
-        session: { messages: [], subscribe: () => () => {}, prompt: async () => {} },
-      }),
+      createSession: async () => {
+        sessionStarts += 1;
+        return {
+          provider: "openai", model: "fixture",
+          session: { messages: [], subscribe: () => () => {}, prompt: async () => {} },
+        };
+      },
     });
     await select(service, messages, first);
     for (let i = 0; i < 100; i++) {
       service.handle({ type: "start", requestId: `prompt-${i}`, prompt: "hello" });
       await new Promise(setImmediate);
     }
-    service.handle({ type: "start", requestId: "overflow", prompt: "must be refused" });
-    expect(messages.at(-1)).toMatchObject({ type: "error", code: "request_log_full" });
+    service.handle({ type: "start", requestId: "request-101", prompt: "after reclamation" });
+    await new Promise(setImmediate);
+    expect(messages.some((item) => item.type === "started" && item.requestId === "request-101" && item.replayed === false)).toBe(true);
+    expect(sessionStarts).toBe(101);
     const beforeReplay = messages.length;
     service.handle({ type: "start", requestId: "prompt-0", prompt: "hello" });
-    expect(messages.at(-1)).toMatchObject({ type: "started", requestId: "prompt-0", replayed: true });
-    expect(messages.length).toBe(beforeReplay + 1);
+    expect(messages.at(-1)).toMatchObject({ type: "error", requestId: "prompt-0", code: "request_expired" });
+    service.handle({ type: "start", requestId: "request-101", prompt: "after reclamation" });
+    expect(messages.at(-1)).toMatchObject({ type: "started", requestId: "request-101", replayed: true });
+    expect(sessionStarts).toBe(101);
+    expect(messages.length).toBe(beforeReplay + 2);
     await service.shutdown();
+  });
+
+  it("gives desktop sessions the higher turn budget in read-only and policy modes instead of hardcoding 8", async () => {
+    const root = temporaryProject();
+    const runMaxTurns = async (permissionMode?: "read-only" | "ask-first" | "workspace"): Promise<number | undefined> => {
+      const { session } = await createDesktopSession({
+        cwd: root,
+        provider: "openai-compatible",
+        model: "fixture",
+        ...(permissionMode === undefined ? {} : { permissionMode }),
+        environment: { CHIVGENT_PROVIDER: "openai-compatible", OPENAI_API_KEY: "fixture-key", OPENAI_BASE_URL: "http://127.0.0.1:1/v1" },
+        authFile: join(root, "absent-auth.json"),
+        createClient: () => ({ async complete() {
+          return { message: { role: "assistant" as const, content: "ok", toolCalls: [] } };
+        } }),
+      });
+      let seen: number | undefined;
+      session.subscribe((event) => {
+        if (event.type === "agent_start") seen = event.maxTurns;
+      });
+      await session.prompt("hello");
+      return seen;
+    };
+
+    expect(await runMaxTurns("read-only")).toBe(DEFAULT_MAX_TURNS);
+    expect(await runMaxTurns("ask-first")).toBe(DEFAULT_WRITE_MAX_TURNS);
+    expect(await runMaxTurns("workspace")).toBe(DEFAULT_WRITE_MAX_TURNS);
   });
 
 });

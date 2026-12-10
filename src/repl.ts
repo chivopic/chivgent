@@ -1,5 +1,6 @@
 import { TuiInput } from "./tui/input.js";
 import { EditorController } from "./tui/editor-input.js";
+import { formatFooterIdentity, formatUserPrompt, idlePermissionHint } from "./tui/chrome.js";
 import { readLiveGitDiff, type GitDiffMode } from "./tui/git-diff.js";
 import { displayWidth, terminalText } from "./tui/text.js";
 import { terminalColorEnabled } from "./tui/selection.js";
@@ -828,8 +829,7 @@ export async function runRepl(options: ReplOptions): Promise<number> {
       // A live Provider wins. Do not fall back to the startup model, and do
       // not invent a name when the model or provider is still unset.
       const model = options.providers === undefined ? options.modelName : options.providers.model;
-      if (provider === undefined || provider.length === 0 || model === undefined || model.length === 0) return undefined;
-      return `${provider} · ${model}`;
+      return formatFooterIdentity(provider, model);
     };
     const editor = new EditorController(output, resolveDraft, {
       history: recent,
@@ -837,12 +837,7 @@ export async function runRepl(options: ReplOptions): Promise<number> {
       color: terminalColorEnabled((output as { isTTY?: boolean }).isTTY === true, process.env),
       footerIdentity,
       ...(options.permissionPolicy !== undefined ? {
-        footerStatus: () => {
-          if (activeSession.planMode) return "Plan · Shift+Tab Auto mode · /help";
-          if (options.permissionPolicy?.mode === "workspace") return "Auto mode · Shift+Tab Ask for me · /help";
-          if (options.permissionPolicy?.mode === "unrestricted") return "Unrestricted · Shift+Tab Plan · /help";
-          return "Ask for me · Shift+Tab Plan · /help";
-        },
+        footerStatus: () => idlePermissionHint(activeSession.planMode, options.permissionPolicy!.mode),
         onShiftTab: async () => {
           const policy = options.permissionPolicy;
           if (policy === undefined) return;
@@ -1098,9 +1093,8 @@ export async function runRepl(options: ReplOptions): Promise<number> {
       if (tuiInput !== undefined) {
         const isOutputTTY = typeof options.output === "object" && options.output !== null && "isTTY" in options.output && options.output.isTTY === true;
         const useColor = terminalColorEnabled(isOutputTTY, process.env);
-        const prefix = useColor ? "\u001b[1m\u001b[2m›\u001b[0m " : "› ";
-        const formattedPrompt = line.split("\n").map((l, i) => `${i === 0 ? prefix : "  "}${terminalText(l)}`).join("\n");
-        write(`\n${formattedPrompt}\n\n`);
+        const promptWidth = terminalWidth({ columns: (options.output as typeof options.output & { columns?: number }).columns });
+        write(`${formatUserPrompt(line, promptWidth, useColor)}\n\n`);
       }
       const automaticSearchName = options.automaticWebSearch?.();
       const webSearch = options.webSearch ?? (automaticSearchName === undefined

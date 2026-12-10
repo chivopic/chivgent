@@ -1,10 +1,10 @@
 # chivgent Desktop 产品与实施规划书
 
-更新：2026-10-19。状态：P1 首批真实只读运行已实现；#68 的单项目历史与最小恢复首批已实现，完整任务导航、旧 CLI 导入及 M1 后续能力仍未实现。
+更新：2026-12-11。状态：真实 Agent 运行、单项目多会话导航（新建 / 切换 / 重命名 / 归档及独立草稿与滚动恢复）、历史持久化与最小恢复、桌面内首次 DeepSeek 配置、受控文件写审批、彩色 Git Diff 工作区面板、Windows 原生可用与便携打包、流式渲染优化、安全 Markdown / 深浅主题、请求去重安全回收（#169）及单实例唤回 / 后台通知已实现；结构化提问、Shell 审批、旧 CLI 导入及签名分发仍未实现。
 
 默认运行真实 Agent，权限模式默认为只读。用户通过 main process 原生目录对话框选择项目；host 解析规范路径并为其创建 `AgentSession`，复用 CLI Provider、凭证解析、流式事件与文件工具。用户可在本次运行选择只读、逐项审批写入或工作区自动写入；逐项审批由 host 校验并在执行前可靠记录。Shell 仍未接入。Provider、模型、兼容 endpoint、API key 与权限模式可从会话设置配置。Renderer 只在密码输入框中短暂持有新输入；Node host 将 Provider 配置保存到应用 userData 的 `desktop-config-v1/provider-profiles.json`，目录权限为 0700、文件为 0600，状态读取不返回 key。配置不写入 CLI `auth.json`。启动时检查本地模型配置，缺少可用配置时显示 DeepSeek 连接表单。凭证解析详见[第 9 节](#9-审批凭证与应用生命周期)。OAuth 刷新仍未接入。
 
-每个项目当前提供一个最小会话，支持多轮上下文；切换到有历史的项目会恢复其会话，首次打开才开始新上下文，运行期间不能切换。Provider/model 改变时用旧 transcript 重建 session。真实运行现在把当前项目及版本化运行记录保存在应用 userData 下的 `desktop-history-v1`；可用 `CHIVGENT_DESKTOP_HISTORY_DIR` 为验证指定隔离目录。host 初始化时恢复所选项目的原子快照；Renderer 刷新不重新提交任务，重启只读取历史和上下文，不自动运行模型或工具。未结束运行显示 interrupted/unknown；未完成工具提示检查工作区。运行期间 host 退出、host 失败或当前 run 报错时，仍为 running 的工具立即显示“结果未知”，保留已有工具输出和部分回答；已完成或已报错的工具保持原状态。历史损坏和写入失败会显示错误，损坏日志保持只读。记录不含凭证配置字段，序列化内容会对常见 token/key 形态脱敏。离线演示仅在显式设置 `CHIVGENT_DESKTOP_DEMO=1` 时启用，当前 demo 路径不持久化。macOS arm64 `.app` 本地打包未签名；这不代表公开发布或签名/安装包已通过 CI；当前桌面 CI 范围以 [workflow](../.github/workflows/ci.yml) 为准。完整恢复与 CLI 兼容仍见 [#68](https://github.com/chivopic/chivgent/issues/68)，UI 后续见 [#69](https://github.com/chivopic/chivgent/issues/69)。
+每个项目在 `desktop-history-v1` 下通过原子写入的 `sessions-<projectHash>.json` 索引管理多个独立会话（支持新建、切换、重命名、归档与恢复），已有单会话 `session-<projectHash>.jsonl` 无损保留为默认会话；每个会话拥有独立多轮模型上下文、独立 JSONL 日志与前端独立草稿/滚动/展开状态。运行期间禁止新建、切换或归档当前会话；索引损坏时明确报错而非当作空历史。Provider/model 改变时用当前会话的旧 transcript 重建 session。真实运行把当前项目及版本化运行记录保存在应用 userData 下的 `desktop-history-v1`；可用 `CHIVGENT_DESKTOP_HISTORY_DIR` 为验证指定隔离目录。host 初始化时恢复所选项目最近活跃会话的原子快照与会话列表；Renderer 刷新不重新提交任务，重启只读取历史和上下文，不自动运行模型或工具。未结束运行显示 interrupted/unknown；未完成工具提示检查工作区。运行期间 host 退出、host 失败或当前 run 报错时，仍为 running 的工具立即显示“结果未知”，保留已有工具输出和部分回答；已完成或已报错的工具保持原状态。历史损坏和写入失败会显示错误，损坏日志保持只读。记录不含凭证配置字段，序列化内容会对常见 token/key 形态脱敏。离线演示仅在显式设置 `CHIVGENT_DESKTOP_DEMO=1` 时启用，当前 demo 路径不持久化。macOS arm64 `.app` 与 Windows `dir`/`portable` 本地打包未签名；这不代表公开发布或签名/安装包已通过 CI；当前桌面 CI 范围以 [workflow](../.github/workflows/ci.yml) 为准。旧 CLI 历史导入与跨进程增强见 [#68](https://github.com/chivopic/chivgent/issues/68)，UI 后续见 [#69](https://github.com/chivopic/chivgent/issues/69)。
 
 ## 1. 产品目标与参考关系
 
@@ -180,9 +180,9 @@ M1 同一 host 只执行一个 Run，其他会话可查看、编辑草稿或等�
 
 请求/响应使用 requestId，事件使用 hostInstanceId/sessionId/runId/sequence；工具条目另有 toolCallId。边界做运行时校验，未知版本拒绝连接。没有密钥也能创建项目和浏览历史，开始真实运行才要求模型可用。
 
-同一 host 保存已受理 run/start 的 requestId 与参数摘要，重复请求返回原 runId，同 ID 不同参数拒绝。记录至少保留到 host 退出；容量到限时拒绝新请求，不能静默淘汰仍可能重试的记录。窗口重建先查询状态，不自动重新提交草稿。
+同一 host 维护分层有界的 `run/start` 去重状态：活跃可重放窗口最多保存 100 条完整记录（运行中或结束后的 10 分钟重放窗口内），相同 `requestId` 且参数一致返回原 `runId`（`replayed: true`），同 ID 不同参数一律返回 `request_conflict`。窗口满或已结束记录超过重放窗口后，host 仅回收已结束记录（绝不回收运行中记录），将其压缩为 `requestId` 摘要与参数指纹转入退役保护表（上限 10,000 条）以释放 prompt 内存。退役或过期记录再次提交时，参数冲突返回 `request_conflict`，参数一致返回 `request_expired`——绝不静默重新执行旧请求，也不冒充 `replayed: true`。当退役保护表也触及硬上限、无法再安全排除旧 ID 重复执行时，host 闭环拒绝新请求并返回 `request_log_full`，要求重启 host。窗口重建先查询状态，不自动重新提交草稿。
 
-Renderer 等待 `run/start` 确认期间保留 Composer 草稿。Host 明确拒绝且尚未受理时（包括请求校验、host 忙、请求记录已满或运行开始前的历史保存失败），界面撤回时间线中的乐观用户消息并保留草稿供编辑重试。与待处理请求 ID 匹配的 `started` 广播也证明 Host 已受理；此时只清空本次提交的文本，等待期间输入的新草稿继续保留。之后到达的 invoke 错误或拒绝不能撤销已受理的运行，后续事件仍正常收束运行；项目切换使旧请求失效，迟到响应不影响新会话。Host 在受理后报告运行错误时不把原请求恢复为未受理草稿。没有匹配的受理广播且响应超时或 IPC 断开时，受理结果未知，界面保留文本并提示先检查会话状态；应用不会自动重发。Prompt 长度上限为 32,000，Model 名称去除首尾空白后的长度上限为 160；超限时发送控件提示并禁用，内容不会被截断，也不会放宽协议校验。
+Renderer 等待 `run/start` 确认期间保留 Composer 草稿。Host 明确拒绝且尚未受理时（包括请求校验、host 忙、请求已过期、请求记录已满或运行开始前的历史保存失败），界面撤回时间线中的乐观用户消息并保留草稿供编辑重试。与待处理请求 ID 匹配的 `started` 广播也证明 Host 已受理；此时只清空本次提交的文本，等待期间输入的新草稿继续保留。之后到达的 invoke 错误或拒绝不能撤销已受理的运行，后续事件仍正常收束运行；项目切换使旧请求失效，迟到响应不影响新会话。Host 在受理后报告运行错误时不把原请求恢复为未受理草稿。没有匹配的受理广播且响应超时或 IPC 断开时，受理结果未知，界面保留文本并提示先检查会话状态；应用不会自动重发。Prompt 长度上限为 32,000，Model 名称去除首尾空白后的长度上限为 160；超限时发送控件提示并禁用，内容不会被截断，也不会放宽协议校验。
 
 hostInstanceId 改变后原请求结果视为未知，不跨 host 自动重试有副作用的任务。
 
@@ -228,6 +228,8 @@ hostInstanceId 改变后原请求结果视为未知，不跨 host 自动重试�
 文件写入通过 host 的审批 broker 接入 `PermissionPolicy`。审批显示操作和工作区上下文，关联 host、Session、Run 与唯一 Approval。重复、过期、跨运行回复不能执行。当前 Desktop 不启用 Shell；接入前需完成命令沙箱与进程清理验收。项目扩展仍在 import 前完成信任判定；CLI 提问和桌面审批共用判定逻辑。
 
 BrowserWindow 开启 contextIsolation/sandbox，关闭 nodeIntegration。preload 暴露明确方法，主进程校验发送者与参数；Markdown 和链接按不可信内容处理。文件预览、diff、编辑器打开同样校验项目边界，不能成为任意文件读取通道。
+
+桌面主进程按 `userData` 目录申请单实例锁；重复启动同一配置目录的第二个进程会直接退出并唤回已有窗口到前台，避免撞上历史单写入者锁。当窗口不在前台且系统支持通知（非 `CHIVGENT_E2E_XVFB=1` 无头 E2E）时，仅在待审批、运行完成或运行出错时发出桌面通知，点击通知唤回主窗口；持续 token 流式输出和用户主动停止不触发通知。
 
 Desktop 设置支持各 Provider 独立的桌面 API key；兼容 endpoint 只属于 `openai-compatible` profile。凭证按环境变量、CLI `auth.json`、桌面 profile 的顺序解析。`openai` 和 `openai-compatible` 共用环境变量名 `OPENAI_API_KEY`，但面向不同的目标端点。桌面端只允许进程启动时选中的 Provider 使用该共享环境 Key；切换到另一个 Provider 时，不会把启动 Provider 的环境 key 转给目标 Provider。桌面 profile 按 Provider 分开保存，Renderer 从不读取已保存的 key，提交后输入框清空，协议状态和历史都不含 key。配置位于应用 userData，不写入 CLI `auth.json`。首次连接通过 DeepSeek 官方[模型列表](https://api-docs.deepseek.com/zh-cn/api/list-models/)验证密钥，请求只携带鉴权头。验证通过后保存 profile，默认模型为 `deepseek-flash`。新录入的 DeepSeek 密钥由主进程调用 Electron `safeStorage` 加密后写入 profile，并优先用于桌面 DeepSeek 请求。主进程和 host 的加解密消息不会转发到 Renderer。已有明文 profile 继续按原顺序解析，用户重新录入 DeepSeek 密钥时更新为加密格式。系统凭证存储不可用时，保存会显示错误，环境变量或 CLI 凭证仍可用于首次配置。Desktop 不调用 OAuth refresh。
 

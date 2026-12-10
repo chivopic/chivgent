@@ -1,6 +1,10 @@
 export const IPC = {
   initialize: "desktop:initialize",
   selectProject: "desktop:select-project",
+  createSession: "desktop:create-session",
+  switchSession: "desktop:switch-session",
+  renameSession: "desktop:rename-session",
+  archiveSession: "desktop:archive-session",
   connectDeepSeek: "desktop:connect-deepseek",
   saveProviderProfile: "desktop:save-provider-profile",
   start: "desktop:start",

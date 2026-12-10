@@ -2,6 +2,7 @@ import type { TurnEndEvent } from "../events.js";
 import { formatTokens } from "../providers/usage.js";
 import { toolTranscript } from "./activity.js";
 import { spinnerFrame } from "./animation.js";
+import { boxRule, layoutFooter } from "./chrome.js";
 import { displayWidth, fitLine, fitLineTail, terminalText } from "./text.js";
 import type { RunningTool, ViewState } from "./state.js";
 
@@ -9,12 +10,20 @@ import type { RunningTool, ViewState } from "./state.js";
 const MAX_LISTED_TOOLS = 3;
 /** Lines of the answer kept visible while it streams. */
 const MAX_TEXT_LINES = 3;
+/** Minimum usable columns needed to draw a legible rounded status box. */
+const MIN_FRAMED_WIDTH = 18;
 
 export interface ViewOptions {
   readonly width: number;
   readonly now: number;
   readonly height?: number;
   readonly animate?: boolean;
+  /** Frame the live status inside a docked rounded box matching the idle composer. */
+  readonly framed?: boolean;
+  /** Active provider and model for the docked footer below the box. */
+  readonly footerIdentity?: string;
+  /** Active mode label for the docked footer below the box. */
+  readonly footerStatus?: string;
 }
 
 export type LayoutLine =
@@ -36,13 +45,26 @@ export type LayoutLine =
       readonly tail: string;
     }
   | { readonly kind: "overflow"; readonly plain: string }
+  | { readonly kind: "spacer"; readonly plain: "" }
+  | { readonly kind: "border"; readonly plain: string }
+  | {
+      readonly kind: "footer";
+      readonly plain: string;
+      readonly identity: string;
+      readonly gap: string;
+      readonly status: string;
+    }
   | {
       readonly kind: "status";
       readonly plain: string;
+      readonly leftBorder?: string;
       readonly spinner?: string;
       readonly gap?: string;
       readonly label?: string;
       readonly rest: string;
+      readonly rightGap?: string;
+      readonly shortcut?: string;
+      readonly rightBorder?: string;
     };
 
 function elapsed(from: number, now: number): string {
@@ -201,6 +223,160 @@ function statusLine(
   return { kind: "status", plain: fallback, rest: fallback };
 }
 
+function makeBoxedStatusLine(
+  innerWidth: number,
+  label: string,
+  parts: readonly string[],
+  shortcut: string,
+  minGap: number,
+  spinner?: string,
+): LayoutLine | undefined {
+  const rest = parts.length === 0 ? "" : `  ·  ${parts.join("  ·  ")}`;
+  const leftPlain = spinner === undefined ? `${label}${rest}` : `${spinner} ${label}${rest}`;
+  const leftWidth = displayWidth(leftPlain);
+  const shortcutWidth = displayWidth(shortcut);
+  if (leftWidth + minGap + shortcutWidth > innerWidth) {
+    return undefined;
+  }
+  const leftBorder = "│ ";
+  const rightBorder = " │";
+  const rightGap = " ".repeat(innerWidth - leftWidth - shortcutWidth);
+  const plain = `${leftBorder}${leftPlain}${rightGap}${shortcut}${rightBorder}`;
+  return {
+    kind: "status",
+    plain,
+    leftBorder,
+    ...(spinner === undefined ? {} : { spinner, gap: " " }),
+    label,
+    rest,
+    rightGap,
+    shortcut,
+    rightBorder,
+  };
+}
+
+function boxedStatusLine(
+  run: NonNullable<ViewState["run"]>,
+  now: number,
+  width: number,
+  animate: boolean,
+): LayoutLine {
+  const { full: status, short: shortStatus } = statusLabels(run.status);
+  const spinner = animate ? spinnerFrame(now - run.startedAt) : undefined;
+  const duration = elapsed(run.startedAt, now);
+  const usage = run.usage;
+  const tokens = usage !== undefined && usage.usage.totalTokens > 0
+    ? `${formatTokens(usage.usage.totalTokens)} tokens${usage.complete ? "" : "+"}`
+    : undefined;
+  const failed = run.failedTools ?? 0;
+  const failureNote = failed > 0 ? `${failed} failed` : undefined;
+  const innerWidth = Math.max(1, width - 4);
+
+  const specs: readonly {
+    readonly label: string;
+    readonly parts: readonly string[];
+    readonly shortcut: string;
+    readonly minGap: number;
+    readonly allowSpinner: boolean;
+  }[] = [
+    {
+      label: status,
+      parts: [`turn ${run.turn}/${run.maxTurns}`, ...(failureNote === undefined ? [] : [failureNote]), duration, ...(tokens === undefined ? [] : [tokens])],
+      shortcut: "ctrl+c to stop",
+      minGap: 2,
+      allowSpinner: true,
+    },
+    {
+      label: status,
+      parts: [`turn ${run.turn}/${run.maxTurns}`, duration, ...(tokens === undefined ? [] : [tokens])],
+      shortcut: "ctrl+c to stop",
+      minGap: 2,
+      allowSpinner: true,
+    },
+    {
+      label: status,
+      parts: [`turn ${run.turn}/${run.maxTurns}`, duration],
+      shortcut: "ctrl+c to stop",
+      minGap: 2,
+      allowSpinner: true,
+    },
+    {
+      label: status,
+      parts: [`${run.turn}/${run.maxTurns}`, duration],
+      shortcut: "^C stop",
+      minGap: 2,
+      allowSpinner: true,
+    },
+    {
+      label: status,
+      parts: [duration],
+      shortcut: "^C stop",
+      minGap: 2,
+      allowSpinner: true,
+    },
+    {
+      label: shortStatus,
+      parts: [duration],
+      shortcut: "^C stop",
+      minGap: 2,
+      allowSpinner: true,
+    },
+    {
+      label: shortStatus,
+      parts: [duration],
+      shortcut: "^C stop",
+      minGap: 2,
+      allowSpinner: false,
+    },
+    {
+      label: shortStatus,
+      parts: [],
+      shortcut: "^C stop",
+      minGap: 2,
+      allowSpinner: true,
+    },
+    {
+      label: shortStatus,
+      parts: [],
+      shortcut: "^C stop",
+      minGap: 1,
+      allowSpinner: false,
+    },
+    {
+      label: shortStatus,
+      parts: [],
+      shortcut: "^C",
+      minGap: 1,
+      allowSpinner: false,
+    },
+  ];
+
+  for (const spec of specs) {
+    const candidate = makeBoxedStatusLine(
+      innerWidth,
+      spec.label,
+      spec.parts,
+      spec.shortcut,
+      spec.minGap,
+      spec.allowSpinner ? spinner : undefined,
+    );
+    if (candidate !== undefined) return candidate;
+  }
+
+  const leftBorder = "│ ";
+  const rightBorder = " │";
+  const fitted = fitLine("^C stop", innerWidth);
+  const rightGap = " ".repeat(Math.max(0, innerWidth - displayWidth(fitted)));
+  return {
+    kind: "status",
+    plain: `${leftBorder}${fitted}${rightGap}${rightBorder}`,
+    leftBorder,
+    rest: fitted,
+    rightGap,
+    rightBorder,
+  };
+}
+
 /**
  * Computes structured layout lines before ANSI styling so styling never
  * affects line clipping, width accounting, or untrusted text sanitization.
@@ -216,11 +392,11 @@ export function layoutView(
 
   const animate = options.animate ?? true;
   const elapsedMs = options.now - run.startedAt;
-  const lines: LayoutLine[] = [];
+  const activity: LayoutLine[] = [];
 
   const tail = run.text.split("\n").filter((line) => line.length > 0).slice(-MAX_TEXT_LINES);
   for (const line of tail) {
-    lines.push({ kind: "text", plain: fitLineTail(line, options.width) });
+    activity.push({ kind: "text", plain: fitLineTail(line, options.width) });
   }
 
   if (run.plan !== undefined) {
@@ -231,7 +407,7 @@ export function layoutView(
     const raw = `  ${prefix}${active === undefined ? "" : ` · ${terminalText(active.step)}`}`;
     const plain = fitLine(raw, options.width);
     if (plain.startsWith(`  ${prefix}`)) {
-      lines.push({
+      activity.push({
         kind: "plan",
         plain,
         indent: "  ",
@@ -239,7 +415,7 @@ export function layoutView(
         detail: plain.slice(2 + prefix.length),
       });
     } else {
-      lines.push({ kind: "overflow", plain });
+      activity.push({ kind: "overflow", plain });
     }
   }
 
@@ -247,16 +423,44 @@ export function layoutView(
   for (let index = 0; index < listed.length; index += 1) {
     const tool = listed[index]!;
     const spinner = animate ? spinnerFrame(elapsedMs, index * 2) : "↳";
-    lines.push(describeTool(tool, options.now, options.width, spinner));
+    activity.push(describeTool(tool, options.now, options.width, spinner));
   }
   const hidden = run.running.length - MAX_LISTED_TOOLS;
   if (hidden > 0) {
-    lines.push({ kind: "overflow", plain: fitLine(`  and ${hidden} more`, options.width) });
+    activity.push({ kind: "overflow", plain: fitLine(`  and ${hidden} more`, options.width) });
   }
 
-  lines.push(statusLine(run, options.now, options.width, animate));
+  const maxHeight = options.height === undefined ? undefined : Math.max(1, options.height);
+  if (options.framed === true && options.width >= MIN_FRAMED_WIDTH && (maxHeight === undefined || maxHeight >= 3)) {
+    const chrome: LayoutLine[] = [
+      { kind: "border", plain: boxRule("╭", "╮", options.width) },
+      boxedStatusLine(run, options.now, options.width, animate),
+      { kind: "border", plain: boxRule("╰", "╯", options.width) },
+    ];
+    if (maxHeight === undefined || maxHeight >= 4) {
+      const footer = layoutFooter(options.footerIdentity, options.footerStatus, options.width);
+      if (footer.plain.length > 0) {
+        chrome.push({ kind: "footer", ...footer });
+      }
+    }
+    if (maxHeight === undefined) {
+      return [...activity, { kind: "spacer", plain: "" }, ...chrome];
+    }
+    const remaining = maxHeight - chrome.length;
+    if (remaining <= 0) {
+      return chrome;
+    }
+    if (activity.length === 0) {
+      return [{ kind: "spacer", plain: "" }, ...chrome];
+    }
+    if (remaining === 1) {
+      return [...activity.slice(-1), ...chrome];
+    }
+    return [...activity.slice(-(remaining - 1)), { kind: "spacer", plain: "" }, ...chrome];
+  }
 
-  return lines.slice(-Math.max(1, options.height ?? lines.length));
+  const lines = [...activity, statusLine(run, options.now, options.width, animate)];
+  return maxHeight === undefined ? lines : lines.slice(-maxHeight);
 }
 
 /**

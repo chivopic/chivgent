@@ -7,17 +7,41 @@ import type { Message } from "@chivgent/messages.ts";
 import type { AppliedCompaction } from "@chivgent/context/context-manager.ts";
 import type { PermissionMode, PermissionApproval } from "@chivgent/permissions.ts";
 import { ApprovalBroker } from "./approval-broker.js";
-import { DesktopHistory, readLastProject, saveLastProject, type DesktopApprovalHistoryEvent, type HistoryEvent, type LoadedHistory } from "./history.js";
+import {
+  archiveProjectSessionEntry,
+  createInitialProjectSessions,
+  createProjectSessionEntry,
+  defaultProjectSessionId,
+  DesktopHistory,
+  loadProjectSessions,
+  readLastProject,
+  renameProjectSessionEntry,
+  saveLastProject,
+  saveProjectSessions,
+  selectProjectSessionEntry,
+  toPublicSessionSummaries,
+  touchProjectSessionEntry,
+  type DesktopApprovalHistoryEvent,
+  type HistoryEvent,
+  type LoadedHistory,
+  type ProjectSessionsIndex,
+} from "./history.js";
 import { readWorkspaceReview } from "./workspace-review.js";
 import {
   acceptedRequestLimit,
   DESKTOP_PROTOCOL_VERSION,
   HOST_CAPABILITIES,
+  requestReplayWindowMs,
+  retiredRequestLimit,
   validateMainToHost,
+  type ArchiveSessionRequest,
+  type CreateSessionRequest,
   type HostToMain,
   type InitializedMessage,
+  type RenameSessionRequest,
   type SaveProviderProfileRequest,
   type StartRequest,
+  type SwitchSessionRequest,
   type ApprovalRespondRequest,
 } from "../protocol/messages.js";
 import { DesktopProviderConfig, type DesktopProviderProfile } from "./provider-config.js";
@@ -25,14 +49,21 @@ import { readProviderAvailability, validateDeepSeekKey } from "./providers.js";
 import type { DeepSeekCredentialCodec } from "../protocol/credentials.js";
 import { resolveDesktopProvider } from "@chivgent/runtime/desktop-runtime.ts";
 
+export type AcceptedStartStatus = "running" | "completed" | "interrupted" | "unknown";
+
 export interface AcceptedStart {
   readonly requestId: string;
   readonly runId: string;
   readonly prompt: string;
   readonly projectPath?: string;
+  readonly sessionId: string;
   readonly provider?: string;
   readonly model?: string;
   readonly permissionMode?: "read-only" | "ask-first" | "workspace";
+  readonly fingerprint: string;
+  readonly acceptedAt: number;
+  status: AcceptedStartStatus;
+  finishedAt?: number;
 }
 
 export interface HostServiceOptions {
@@ -47,6 +78,10 @@ export interface HostServiceOptions {
   readonly deepSeekCredentialCodec?: DeepSeekCredentialCodec;
   readonly providerEnvironment?: NodeJS.ProcessEnv;
   readonly permissionMode?: "read-only" | "ask-first" | "workspace";
+  readonly maxAcceptedRequests?: number;
+  readonly maxRetiredRequests?: number;
+  readonly requestReplayWindowMs?: number;
+  readonly now?: () => number;
 }
 
 export interface RuntimeSession {
@@ -88,6 +123,11 @@ export class HostService {
   private readonly defaultProvider: string;
   private readonly compatibleBaseURL: string | undefined;
   private readonly accepted = new Map<string, AcceptedStart>();
+  private readonly retired = new Map<string, string>();
+  private readonly maxAcceptedRequests: number;
+  private readonly maxRetiredRequests: number;
+  private readonly replayWindowMs: number;
+  private readonly now: () => number;
   private active: ActiveRun | undefined;
   private sequence = 0;
   private closed = false;
@@ -104,6 +144,8 @@ export class HostService {
   private providerConnection: Promise<void> | undefined;
   private history: DesktopHistory | undefined;
   private loadedHistory: LoadedHistory | undefined;
+  private projectSessions: ProjectSessionsIndex | undefined;
+  private activeSessionId: string | undefined;
   private timelineEvents: HistoryEvent[] = [];
   private historyNotice: string | undefined;
   private approvalBroker: ApprovalBroker | undefined;
@@ -123,6 +165,10 @@ export class HostService {
     this.permissionMode = options.permissionMode ?? "read-only";
     this.defaultProvider = options.defaultProvider || "openai";
     this.compatibleBaseURL = safeEndpoint(options.compatibleBaseURL);
+    this.maxAcceptedRequests = normalizePositiveInt(options.maxAcceptedRequests, acceptedRequestLimit());
+    this.maxRetiredRequests = normalizeNonNegativeInt(options.maxRetiredRequests, retiredRequestLimit());
+    this.replayWindowMs = normalizeNonNegativeInt(options.requestReplayWindowMs, requestReplayWindowMs());
+    this.now = options.now ?? (() => Date.now());
     this.instanceId = `host-${this.createId()}`;
   }
 
@@ -158,6 +204,18 @@ export class HostService {
         return;
       case "select-project":
         void this.selectProject(request.requestId, request.path);
+        return;
+      case "create-session":
+        void this.createSessionEntry(request);
+        return;
+      case "switch-session":
+        void this.switchSessionEntry(request);
+        return;
+      case "rename-session":
+        this.renameSessionEntry(request);
+        return;
+      case "archive-session":
+        void this.archiveSessionEntry(request);
         return;
       case "save-provider-profile":
         void this.saveProviderProfile(request);
@@ -205,6 +263,7 @@ export class HostService {
       ...(profiles === undefined ? {} : { providerProfiles: profiles.profiles }),
       ...(notice === undefined ? {} : { providerConfigNotice: notice }),
       ...(this.historyNotice === undefined ? {} : { historyNotice: this.historyNotice }),
+      ...(this.projectSessions === undefined ? {} : { sessions: toPublicSessionSummaries(this.projectSessions) }),
       ...(snapshot === undefined ? {} : { snapshot }),
     };
     this.send(message);
@@ -256,14 +315,37 @@ export class HostService {
   }
 
   private start(request: StartRequest): void {
+    const now = this.now();
+    const currentSessionId = this.sessionId();
+    const fingerprint = requestFingerprint(request, this.projectPath, currentSessionId);
     const previous = this.accepted.get(request.requestId);
     if (previous !== undefined) {
-      if (previous.prompt !== request.prompt || previous.projectPath !== this.projectPath || previous.provider !== request.provider || previous.model !== request.model || previous.permissionMode !== request.permissionMode) {
+      if (
+        previous.fingerprint !== fingerprint ||
+        previous.prompt !== request.prompt ||
+        previous.projectPath !== this.projectPath ||
+        previous.sessionId !== currentSessionId ||
+        previous.provider !== request.provider ||
+        previous.model !== request.model ||
+        previous.permissionMode !== request.permissionMode
+      ) {
         this.send({
           type: "error",
           requestId: request.requestId,
           code: "request_conflict",
           message: "This requestId was already accepted with a different prompt.",
+        });
+        return;
+      }
+      if (this.isReplayExpired(previous, now)) {
+        if (this.retired.size < this.maxRetiredRequests) {
+          this.retireAccepted(previous);
+        }
+        this.send({
+          type: "error",
+          requestId: request.requestId,
+          code: "request_expired",
+          message: "This requestId is outside the deduplication retry window. Check session status before submitting a new request.",
         });
         return;
       }
@@ -275,12 +357,22 @@ export class HostService {
       });
       return;
     }
-    if (this.accepted.size >= acceptedRequestLimit()) {
+    const retiredFingerprint = this.retired.get(hashRequestId(request.requestId));
+    if (retiredFingerprint !== undefined) {
+      if (retiredFingerprint !== fingerprint) {
+        this.send({
+          type: "error",
+          requestId: request.requestId,
+          code: "request_conflict",
+          message: "This requestId was already accepted with a different prompt.",
+        });
+        return;
+      }
       this.send({
         type: "error",
         requestId: request.requestId,
-        code: "request_log_full",
-        message: "The host cannot accept another start until it restarts.",
+        code: "request_expired",
+        message: "This requestId is outside the deduplication retry window. Check session status before submitting a new request.",
       });
       return;
     }
@@ -297,6 +389,16 @@ export class HostService {
       this.send({ type: "error", requestId: request.requestId, code: "project_required", message: "请先选择项目目录。" });
       return;
     }
+    this.reclaimSettledRequests(now);
+    if (this.accepted.size >= this.maxAcceptedRequests) {
+      this.send({
+        type: "error",
+        requestId: request.requestId,
+        code: "request_log_full",
+        message: "The host cannot safely track another start request until it restarts.",
+      });
+      return;
+    }
 
     const runId = `run-${this.createId()}`;
     const accepted: AcceptedStart = {
@@ -304,13 +406,26 @@ export class HostService {
       runId,
       prompt: request.prompt,
       ...(this.projectPath === undefined ? {} : { projectPath: this.projectPath }),
+      sessionId: currentSessionId,
       ...(request.provider === undefined ? {} : { provider: request.provider }),
       ...(request.model === undefined ? {} : { model: request.model }),
       ...(request.permissionMode === undefined ? {} : { permissionMode: request.permissionMode }),
+      fingerprint,
+      acceptedAt: now,
+      status: "running",
     };
     this.accepted.set(request.requestId, accepted);
+    let touchedSessions: ProjectSessionsIndex | undefined;
     try {
       this.history?.saveRun({ type: "run", runId, prompt: request.prompt, status: "started" });
+      if (this.projectSessions !== undefined && this.projectPath !== undefined) {
+        const updatedIndex = touchProjectSessionEntry(this.projectSessions, currentSessionId, request.prompt, now);
+        if (this.historyDirectory !== undefined) {
+          saveProjectSessions(this.historyDirectory, updatedIndex);
+        }
+        this.projectSessions = updatedIndex;
+        touchedSessions = updatedIndex;
+      }
     } catch (error: unknown) {
       this.accepted.delete(request.requestId);
       this.send({ type: "error", requestId: request.requestId, runId, code: "history_write_failed", message: `历史保存失败，未开始运行：${error instanceof Error ? error.message : "未知错误"}` });
@@ -329,6 +444,15 @@ export class HostService {
       runId,
       replayed: false,
     });
+    if (touchedSessions !== undefined && this.projectPath !== undefined) {
+      this.send({
+        type: "sessions-updated",
+        requestId: `session-touch-${runId}`,
+        projectPath: this.projectPath,
+        activeSessionId: touchedSessions.activeSessionId,
+        sessions: toPublicSessionSummaries(touchedSessions),
+      });
+    }
 
     const onEvent = (event: AgentEvent): void => {
       this.sequence += 1;
@@ -352,6 +476,7 @@ export class HostService {
       });
     };
 
+    let settledStatus: AcceptedStartStatus = "unknown";
     const run = async (): Promise<void> => {
       if (this.createSession !== undefined) {
         let profile: DesktopProviderProfile | undefined;
@@ -361,6 +486,7 @@ export class HostService {
             controller.signal,
           );
           if (profileResult.aborted) {
+            settledStatus = "interrupted";
             this.send({ type: "error", requestId: request.requestId, runId, code: "cancelled", message: "运行已停止。" });
             return;
           }
@@ -383,11 +509,13 @@ export class HostService {
             mode === "read-only" ? undefined : mode, approval, profile);
           const initialized = await awaitWithAbort(pendingSession, controller.signal);
           if (initialized.aborted) {
+            settledStatus = "interrupted";
             void pendingSession.then((late) => closeRuntimeSession(late)).catch(() => {});
             this.send({ type: "error", requestId: request.requestId, runId, code: "cancelled", message: "运行已停止。" });
             return;
           }
           if (this.active?.runId !== runId || controller.signal.aborted || this.closed) {
+            settledStatus = "interrupted";
             await closeRuntimeSession(initialized.value);
             return;
           }
@@ -398,6 +526,7 @@ export class HostService {
             ...(baseURL === undefined ? {} : { baseURL }) });
         }
         if (controller.signal.aborted) {
+          settledStatus = "interrupted";
           this.send({ type: "error", requestId: request.requestId, runId, code: "cancelled", message: "运行已取消。" });
           return;
         }
@@ -410,6 +539,7 @@ export class HostService {
           this.loadedHistory = this.history?.snapshot() ?? this.loadedHistory;
           const terminal = findLastTerminalEvent(this.timelineEvents, runId);
           const status = terminal?.event.type === "agent_end" && terminal.event.status === "completed" ? "completed" : "interrupted";
+          settledStatus = status;
           this.history?.saveRun({ type: "run", runId, prompt: request.prompt, status });
         } finally {
           unsubscribe();
@@ -418,11 +548,13 @@ export class HostService {
           await closeRuntimeSession(current);
         }
       } else {
-        await this.createAgent(onEvent, this.projectPath).run(request.prompt, { signal: controller.signal });
+        const result = await this.createAgent(onEvent, this.projectPath).run(request.prompt, { signal: controller.signal });
+        settledStatus = result.status === "completed" ? "completed" : result.status === "aborted" ? "interrupted" : "unknown";
       }
     };
     void run()
       .catch((error: unknown) => {
+        settledStatus = "unknown";
         try { this.history?.saveRun({ type: "run", runId, prompt: request.prompt, status: "unknown" }); } catch { /* The error message below keeps the failure visible. */ }
         this.send({
           type: "error",
@@ -433,6 +565,8 @@ export class HostService {
         });
       })
       .finally(() => {
+        accepted.status = settledStatus;
+        accepted.finishedAt = this.now();
         this.cancelPendingApprovals();
         this.approvalBroker = undefined;
         if (this.active?.runId === runId) {
@@ -440,6 +574,35 @@ export class HostService {
         }
         resolveDone();
       });
+  }
+
+  private isReplayExpired(entry: AcceptedStart, now: number): boolean {
+    if (entry.status === "running" || entry.finishedAt === undefined) return false;
+    return now - entry.finishedAt > this.replayWindowMs;
+  }
+
+  private retireAccepted(entry: AcceptedStart): void {
+    this.accepted.delete(entry.requestId);
+    this.retired.set(hashRequestId(entry.requestId), entry.fingerprint);
+  }
+
+  private reclaimSettledRequests(now: number): void {
+    for (const entry of [...this.accepted.values()]) {
+      if (this.retired.size >= this.maxRetiredRequests) return;
+      if (this.isReplayExpired(entry, now)) {
+        this.retireAccepted(entry);
+      }
+    }
+    if (this.accepted.size < this.maxAcceptedRequests) return;
+    const settled = [...this.accepted.values()]
+      .filter((entry) => entry.status !== "running")
+      .sort((a, b) => (a.finishedAt ?? a.acceptedAt) - (b.finishedAt ?? b.acceptedAt));
+    for (const entry of settled) {
+      if (this.accepted.size < this.maxAcceptedRequests || this.retired.size >= this.maxRetiredRequests) {
+        return;
+      }
+      this.retireAccepted(entry);
+    }
   }
 
   private async saveProviderProfile(request: SaveProviderProfileRequest): Promise<void> {
@@ -466,7 +629,12 @@ export class HostService {
         this.send({ type: "project-selected", requestId, path: canonical });
         return;
       }
-      const nextHistory = this.historyDirectory === undefined ? undefined : DesktopHistory.open(this.historyDirectory, canonical);
+      const nextSessions = this.historyDirectory === undefined
+        ? createInitialProjectSessions(canonical, this.now())
+        : loadProjectSessions(this.historyDirectory, canonical, this.now());
+      const nextHistory = this.historyDirectory === undefined
+        ? undefined
+        : DesktopHistory.open(this.historyDirectory, canonical, nextSessions.activeSessionId);
       try {
         if (this.historyDirectory !== undefined) saveLastProject(this.historyDirectory, canonical);
       } catch (error: unknown) {
@@ -478,6 +646,8 @@ export class HostService {
       this.session = undefined;
       this.history = nextHistory;
       this.projectPath = canonical;
+      this.projectSessions = nextSessions;
+      this.activeSessionId = nextSessions.activeSessionId;
       this.historyNotice = undefined;
       this.loadedHistory = this.history?.snapshot();
       this.timelineEvents = [...(this.loadedHistory?.events ?? [])];
@@ -492,6 +662,178 @@ export class HostService {
     }
   }
 
+  private async createSessionEntry(request: CreateSessionRequest): Promise<void> {
+    if (this.projectPath === undefined || this.projectSessions === undefined) {
+      this.send({ type: "error", requestId: request.requestId, code: "project_required", message: "请先选择项目目录。" });
+      return;
+    }
+    if (this.active !== undefined || this.providerConnection !== undefined) {
+      this.send({ type: "error", requestId: request.requestId, code: "busy", message: "运行期间不能新建会话。" });
+      return;
+    }
+    const projectPath = this.projectPath;
+    const nextSessionId = `session-${this.createId()}`;
+    try {
+      const nextIndex = createProjectSessionEntry(this.projectSessions, nextSessionId, request.title, this.now());
+      const nextHistory = this.historyDirectory === undefined
+        ? undefined
+        : DesktopHistory.open(this.historyDirectory, projectPath, nextSessionId);
+      try {
+        if (this.historyDirectory !== undefined) {
+          saveProjectSessions(this.historyDirectory, nextIndex);
+        }
+      } catch (error: unknown) {
+        nextHistory?.close();
+        throw error;
+      }
+      await this.activateLoadedSession(nextIndex, nextHistory);
+      const snapshot = this.snapshot();
+      this.send({
+        type: "sessions-updated",
+        requestId: request.requestId,
+        projectPath,
+        activeSessionId: nextIndex.activeSessionId,
+        sessions: toPublicSessionSummaries(nextIndex),
+        ...(snapshot === undefined ? {} : { snapshot }),
+      });
+    } catch (error: unknown) {
+      this.send({ type: "error", requestId: request.requestId, code: "session_failed", message: error instanceof Error ? error.message : "无法创建新会话。" });
+    }
+  }
+
+  private async switchSessionEntry(request: SwitchSessionRequest): Promise<void> {
+    if (this.projectPath === undefined || this.projectSessions === undefined) {
+      this.send({ type: "error", requestId: request.requestId, code: "project_required", message: "请先选择项目目录。" });
+      return;
+    }
+    if (this.active !== undefined || this.providerConnection !== undefined) {
+      this.send({ type: "error", requestId: request.requestId, code: "busy", message: "运行期间不能切换会话。" });
+      return;
+    }
+    const projectPath = this.projectPath;
+    if (request.sessionId === this.activeSessionId) {
+      const snapshot = this.snapshot();
+      this.send({
+        type: "sessions-updated",
+        requestId: request.requestId,
+        projectPath,
+        activeSessionId: this.projectSessions.activeSessionId,
+        sessions: toPublicSessionSummaries(this.projectSessions),
+        ...(snapshot === undefined ? {} : { snapshot }),
+      });
+      return;
+    }
+    try {
+      const nextIndex = selectProjectSessionEntry(this.projectSessions, request.sessionId);
+      const nextHistory = this.historyDirectory === undefined
+        ? undefined
+        : DesktopHistory.open(this.historyDirectory, projectPath, request.sessionId);
+      try {
+        if (this.historyDirectory !== undefined) {
+          saveProjectSessions(this.historyDirectory, nextIndex);
+        }
+      } catch (error: unknown) {
+        nextHistory?.close();
+        throw error;
+      }
+      await this.activateLoadedSession(nextIndex, nextHistory);
+      const snapshot = this.snapshot();
+      this.send({
+        type: "sessions-updated",
+        requestId: request.requestId,
+        projectPath,
+        activeSessionId: nextIndex.activeSessionId,
+        sessions: toPublicSessionSummaries(nextIndex),
+        ...(snapshot === undefined ? {} : { snapshot }),
+      });
+    } catch (error: unknown) {
+      this.send({ type: "error", requestId: request.requestId, code: "session_failed", message: error instanceof Error ? error.message : "无法切换会话。" });
+    }
+  }
+
+  private renameSessionEntry(request: RenameSessionRequest): void {
+    if (this.projectPath === undefined || this.projectSessions === undefined) {
+      this.send({ type: "error", requestId: request.requestId, code: "project_required", message: "请先选择项目目录。" });
+      return;
+    }
+    try {
+      const nextIndex = renameProjectSessionEntry(this.projectSessions, request.sessionId, request.title, this.now());
+      if (this.historyDirectory !== undefined) {
+        saveProjectSessions(this.historyDirectory, nextIndex);
+      }
+      this.projectSessions = nextIndex;
+      this.send({
+        type: "sessions-updated",
+        requestId: request.requestId,
+        projectPath: this.projectPath,
+        activeSessionId: nextIndex.activeSessionId,
+        sessions: toPublicSessionSummaries(nextIndex),
+      });
+    } catch (error: unknown) {
+      this.send({ type: "error", requestId: request.requestId, code: "session_failed", message: error instanceof Error ? error.message : "无法重命名会话。" });
+    }
+  }
+
+  private async archiveSessionEntry(request: ArchiveSessionRequest): Promise<void> {
+    if (this.projectPath === undefined || this.projectSessions === undefined) {
+      this.send({ type: "error", requestId: request.requestId, code: "project_required", message: "请先选择项目目录。" });
+      return;
+    }
+    const isActiveTarget = request.sessionId === this.activeSessionId;
+    if (request.archived && isActiveTarget && (this.active !== undefined || this.providerConnection !== undefined)) {
+      this.send({ type: "error", requestId: request.requestId, code: "busy", message: "运行期间不能归档当前会话。" });
+      return;
+    }
+    const projectPath = this.projectPath;
+    try {
+      const { index: nextIndex, switchedActive } = archiveProjectSessionEntry(this.projectSessions, request.sessionId, request.archived, this.now());
+      let nextHistory: DesktopHistory | undefined;
+      if (switchedActive && this.historyDirectory !== undefined) {
+        nextHistory = DesktopHistory.open(this.historyDirectory, projectPath, nextIndex.activeSessionId);
+      }
+      try {
+        if (this.historyDirectory !== undefined) {
+          saveProjectSessions(this.historyDirectory, nextIndex);
+        }
+      } catch (error: unknown) {
+        nextHistory?.close();
+        throw error;
+      }
+      if (switchedActive) {
+        await this.activateLoadedSession(nextIndex, nextHistory);
+      } else {
+        this.projectSessions = nextIndex;
+      }
+      const snapshot = switchedActive ? this.snapshot() : undefined;
+      this.send({
+        type: "sessions-updated",
+        requestId: request.requestId,
+        projectPath,
+        activeSessionId: nextIndex.activeSessionId,
+        sessions: toPublicSessionSummaries(nextIndex),
+        ...(snapshot === undefined ? {} : { snapshot }),
+      });
+    } catch (error: unknown) {
+      this.send({ type: "error", requestId: request.requestId, code: "session_failed", message: error instanceof Error ? error.message : "无法更新会话归档状态。" });
+    }
+  }
+
+  private async activateLoadedSession(nextIndex: ProjectSessionsIndex, nextHistory: DesktopHistory | undefined): Promise<void> {
+    this.history?.close();
+    await closeRuntimeSession(this.session);
+    this.session = undefined;
+    this.sessionConfigKey = undefined;
+    this.cachedMessages = undefined;
+    this.cachedCompaction = undefined;
+    this.history = nextHistory;
+    this.projectSessions = nextIndex;
+    this.activeSessionId = nextIndex.activeSessionId;
+    this.historyNotice = undefined;
+    this.loadedHistory = this.history?.snapshot();
+    this.timelineEvents = [...(this.loadedHistory?.events ?? [])];
+    this.sequence = maxEventSequence(this.sequence, this.timelineEvents);
+  }
+
   private restoreLastProject(): void {
     if (this.historyDirectory === undefined || this.projectPath !== undefined || this.closed) return;
     try {
@@ -499,9 +841,12 @@ export class HostService {
       if (lastProject === undefined) return;
       const canonical = realpathSync(lastProject);
       if (!statSync(canonical).isDirectory()) return;
-      const history = DesktopHistory.open(this.historyDirectory, canonical);
+      const sessions = loadProjectSessions(this.historyDirectory, canonical, this.now());
+      const history = DesktopHistory.open(this.historyDirectory, canonical, sessions.activeSessionId);
       this.history = history;
       this.projectPath = canonical;
+      this.projectSessions = sessions;
+      this.activeSessionId = sessions.activeSessionId;
       this.loadedHistory = history.snapshot();
       this.timelineEvents = [...this.loadedHistory.events];
       this.sequence = maxEventSequence(0, this.timelineEvents);
@@ -513,12 +858,14 @@ export class HostService {
   private snapshot() {
     if (this.projectPath === undefined) return undefined;
     const history = this.history?.snapshot() ?? this.loadedHistory;
-    if (history === undefined) return undefined;
+    const sessionId = history?.sessionId ?? this.sessionId();
+    const projectPath = history?.projectPath ?? this.projectPath;
+    if (history === undefined && this.projectSessions === undefined) return undefined;
     const events = this.timelineEvents;
     const currentRun = this.active === undefined
-      ? history.activeRun
+      ? history?.activeRun
       : { runId: this.active.runId, prompt: this.active.prompt, status: "running" as const };
-    const runs: Array<{ runId: string; prompt: string; status: "started" | "running" | "completed" | "interrupted" | "unknown" }> = history.runs.map(({ runId, prompt, status }) => ({ runId, prompt, status }));
+    const runs: Array<{ runId: string; prompt: string; status: "started" | "running" | "completed" | "interrupted" | "unknown" }> = (history?.runs ?? []).map(({ runId, prompt, status }) => ({ runId, prompt, status }));
     if (this.active !== undefined) {
       const previousIndex = runs.findIndex((run) => run.runId === this.active?.runId);
       const activeRun = { runId: this.active.runId, prompt: this.active.prompt, status: "running" as const };
@@ -527,15 +874,15 @@ export class HostService {
     }
     return {
       hostInstanceId: this.instanceId,
-      sessionId: history.sessionId,
-      projectPath: history.projectPath,
+      sessionId,
+      projectPath,
       sequence: this.sequence,
       events: events.map(({ sequence, runId, event }) => ({ sequence, runId, event })),
       ...(currentRun === undefined ? {} : { run: currentRun }),
       runs,
-      pendingApprovals: [...this.pendingApprovals].map(([approvalId, approval]) => ({ type: "approval" as const, hostInstanceId: this.instanceId, sessionId: history.sessionId, approvalId, ...approval })),
-      incomplete: history.incomplete,
-      corruption: history.corruption,
+      pendingApprovals: [...this.pendingApprovals].map(([approvalId, approval]) => ({ type: "approval" as const, hostInstanceId: this.instanceId, sessionId, approvalId, ...approval })),
+      incomplete: history?.incomplete ?? false,
+      corruption: history?.corruption ?? null,
     };
   }
 
@@ -565,7 +912,7 @@ export class HostService {
   }
 
   private sessionId(): string {
-    return this.history?.sessionId ?? `session-${createHash("sha256").update(this.projectPath ?? "no-project").digest("hex").slice(0, 24)}`;
+    return this.history?.sessionId ?? this.activeSessionId ?? (this.projectPath === undefined ? `session-${createHash("sha256").update("no-project").digest("hex").slice(0, 24)}` : defaultProjectSessionId(this.projectPath));
   }
 
   private interrupt(requestId: string, runId: string): void {
@@ -685,6 +1032,31 @@ function maxEventSequence(base: number, events: readonly HistoryEvent[]): number
     if (seq > max) max = seq;
   }
   return max;
+}
+
+function hashRequestId(requestId: string): string {
+  return createHash("sha256").update(requestId).digest("hex").slice(0, 32);
+}
+
+function requestFingerprint(request: StartRequest, projectPath: string | undefined, sessionId: string): string {
+  return createHash("sha256")
+    .update(JSON.stringify([
+      request.prompt,
+      projectPath ?? null,
+      sessionId,
+      request.provider ?? null,
+      request.model ?? null,
+      request.permissionMode ?? null,
+    ]))
+    .digest("hex");
+}
+
+function normalizePositiveInt(value: number | undefined, fallback: number): number {
+  return value !== undefined && Number.isSafeInteger(value) && value > 0 ? value : fallback;
+}
+
+function normalizeNonNegativeInt(value: number | undefined, fallback: number): number {
+  return value !== undefined && Number.isSafeInteger(value) && value >= 0 ? value : fallback;
 }
 
 function readRequestId(value: unknown): string | undefined {

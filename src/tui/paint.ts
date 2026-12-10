@@ -6,11 +6,15 @@ const CLEAR_LINE = "\u001B[2K";
 const CARRIAGE_RETURN = "\r";
 const SYNC_START = "\u001B[?2026h";
 const SYNC_END = "\u001B[?2026l";
+const HIDE_CURSOR = "\u001B[?25l";
+const SHOW_CURSOR = "\u001B[?25h";
 
 export interface PainterOptions {
   readonly stream: OutputStream;
   /** Wrap each frame in DEC Mode 2026 synchronized output markers when supported. */
   readonly synchronizedOutput?: boolean;
+  /** Hide the terminal cursor while the live region is visible, restoring it on clear. */
+  readonly hideCursor?: boolean;
 }
 
 /**
@@ -31,6 +35,7 @@ export class Painter {
   private previous: readonly string[] = [];
   private invalidated = false;
   private previousRows = 0;
+  private cursorHidden = false;
 
   constructor(private readonly options: PainterOptions) {}
 
@@ -59,12 +64,18 @@ export class Painter {
   }
 
   render(lines: readonly string[]): void {
-    if (!this.invalidated && sameLines(this.previous, lines)) {
+    const wantHidden = this.options.hideCursor === true && lines.length > 0;
+    const cursorTransition = wantHidden && !this.cursorHidden
+      ? HIDE_CURSOR
+      : !wantHidden && this.cursorHidden
+        ? SHOW_CURSOR
+        : "";
+    if (!this.invalidated && cursorTransition.length === 0 && sameLines(this.previous, lines)) {
       return;
     }
     // Back to the top of the region, then forward a line at a time, so the
     // cursor ends where it began and the caller's prompt line is undisturbed.
-    let out = CURSOR_UP.repeat(this.previousRows) + CARRIAGE_RETURN;
+    let out = (wantHidden ? cursorTransition : "") + CURSOR_UP.repeat(this.previousRows) + CARRIAGE_RETURN;
 
     const height = Math.max(this.previousRows, lines.length);
     for (let index = 0; index < height; index += 1) {
@@ -82,27 +93,37 @@ export class Painter {
       out += CURSOR_UP.repeat(height - lines.length);
     }
 
+    if (!wantHidden && cursorTransition.length > 0) {
+      out += cursorTransition;
+    }
+
     this.writeFrame(out);
     this.previous = [...lines];
     this.previousRows = lines.length;
     this.invalidated = false;
+    this.cursorHidden = wantHidden;
   }
 
   /** Erases the region entirely, leaving the cursor where it began. */
-  clear(): void {
+  clear(options: { readonly keepCursorHidden?: boolean } = {}): void {
     const height = this.previousRows;
-    if (height === 0) {
+    const restoreCursor = this.cursorHidden && options.keepCursorHidden !== true;
+    if (height === 0 && !restoreCursor) {
       return;
     }
-    this.writeFrame(
-      CURSOR_UP.repeat(height) +
+    const erase = height === 0
+      ? ""
+      : CURSOR_UP.repeat(height) +
         CARRIAGE_RETURN +
         `${CLEAR_LINE}\n`.repeat(height) +
-        CURSOR_UP.repeat(height),
-    );
+        CURSOR_UP.repeat(height);
+    this.writeFrame(erase + (restoreCursor ? SHOW_CURSOR : ""));
     this.previous = [];
     this.previousRows = 0;
     this.invalidated = false;
+    if (restoreCursor) {
+      this.cursorHidden = false;
+    }
   }
 
   private writeFrame(payload: string): void {

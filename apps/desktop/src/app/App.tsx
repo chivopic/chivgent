@@ -3,14 +3,19 @@ import { nextRequestId, shouldSubmitOnEnter } from "./input.js";
 import { MarkdownContent } from "./markdown.js";
 import { initialDeskState, phaseLabel, reduceDesk, type TimelineItem } from "./reduce.js";
 import { isNearBottom } from "./scroll.js";
+import { SessionUiStateStore } from "./session-ui-state.js";
 import { createStreamBatcher, type StreamBatcher } from "./stream-batcher.js";
 import { applyTheme, readInitialTheme, type ThemeMode } from "./theme.js";
-import { MAX_API_KEY_LENGTH, MAX_MODEL_LENGTH, MAX_PROMPT_LENGTH, type ApprovalMessage, type HostStatus, type HostToMain, type IpcResult } from "../protocol/messages.js";
+import { MAX_API_KEY_LENGTH, MAX_MODEL_LENGTH, MAX_PROMPT_LENGTH, MAX_SESSION_TITLE_LENGTH, type ApprovalMessage, type HostStatus, type HostToMain, type IpcResult, type SessionSnapshot, type SessionSummary } from "../protocol/messages.js";
 import leafMark from "./assets/chivgent-leaf-mark.png";
 
 interface DesktopApi {
   initialize(): Promise<IpcResult<HostToMain>>;
   selectProject(): Promise<IpcResult<HostToMain>>;
+  createSession?(payload: { requestId: string; title?: string }): Promise<IpcResult<HostToMain>>;
+  switchSession?(payload: { requestId: string; sessionId: string }): Promise<IpcResult<HostToMain>>;
+  renameSession?(payload: { requestId: string; sessionId: string; title: string }): Promise<IpcResult<HostToMain>>;
+  archiveSession?(payload: { requestId: string; sessionId: string; archived: boolean }): Promise<IpcResult<HostToMain>>;
   connectDeepSeek(apiKey: string): Promise<IpcResult<HostToMain>>;
   saveProviderProfile(payload: { requestId: string; provider: string; model: string; apiKey?: string; baseURL?: string }): Promise<IpcResult<HostToMain>>;
   start(payload: { requestId: string; prompt: string; provider?: string; model?: string; permissionMode?: "read-only" | "ask-first" | "workspace" }): Promise<IpcResult<HostToMain>>;
@@ -53,6 +58,11 @@ export function App(): JSX.Element {
   const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
   const [projectPath, setProjectPath] = useState("");
   const [projectError, setProjectError] = useState("");
+  const [sessions, setSessions] = useState<readonly SessionSummary[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState("");
+  const [showArchived, setShowArchived] = useState(false);
+  const [renamingSessionId, setRenamingSessionId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
   const [runtimeConfig, setRuntimeConfig] = useState<{ provider: string; model: string; endpoint?: string } | null>(null);
   const [compatibleEndpoint, setCompatibleEndpoint] = useState("");
   const [demoMode, setDemoMode] = useState(false);
@@ -94,8 +104,51 @@ export function App(): JSX.Element {
   const autoScrollRafRef = useRef<number | null>(null);
   const lastComposerHeightRef = useRef<number>(0);
   const batcherRef = useRef<StreamBatcher | null>(null);
+  const sessionUiStoreRef = useRef(new SessionUiStateStore());
+  const activeSessionIdRef = useRef("");
+  const draftRef = useRef("");
+  const expandedRef = useRef<ReadonlySet<string>>(new Set());
+  const pendingScrollTopRef = useRef<number | null>(null);
   runIdRef.current = state.runId;
   stuckRef.current = stuck;
+  activeSessionIdRef.current = activeSessionId;
+  draftRef.current = draft;
+  expandedRef.current = expanded;
+
+  const swapSessionUi = useCallback((nextSessionId: string) => {
+    const previousId = activeSessionIdRef.current;
+    if (previousId && previousId !== nextSessionId) {
+      sessionUiStoreRef.current.save(previousId, {
+        draft: draftRef.current,
+        scrollTop: timelineRef.current?.scrollTop ?? 0,
+        stuck: stuckRef.current,
+        expanded: [...expandedRef.current],
+      });
+    }
+    if (nextSessionId !== previousId) {
+      const restored = sessionUiStoreRef.current.read(nextSessionId);
+      draftRevisionRef.current += 1;
+      setDraft(restored.draft);
+      setStuck(restored.stuck);
+      setExpanded(new Set(restored.expanded));
+      pendingScrollTopRef.current = restored.stuck ? null : restored.scrollTop;
+      setActiveSessionId(nextSessionId);
+      activeSessionIdRef.current = nextSessionId;
+    }
+  }, []);
+
+  const hydrateFromSnapshot = useCallback((snapshot: SessionSnapshot) => {
+    swapSessionUi(snapshot.sessionId);
+    setProjectPath(snapshot.projectPath);
+    eventCursorRef.current = {
+      hostInstanceId: snapshot.hostInstanceId,
+      sessionId: snapshot.sessionId,
+      sequence: snapshot.sequence,
+      refreshing: false,
+    };
+    dispatch({ type: "hydrate", snapshot });
+    setPendingApprovals(snapshot.pendingApprovals ?? []);
+  }, [swapSessionUi]);
 
   useEffect(() => {
     applyTheme(theme);
@@ -142,13 +195,23 @@ export function App(): JSX.Element {
           setProjectError(message.historyNotice);
           dispatch({ type: "fail", message: message.historyNotice });
         }
+        if (message.sessions !== undefined) {
+          setSessions(message.sessions);
+        }
         if (message.snapshot !== undefined) {
           const cursor = eventCursorRef.current;
           if (cursor.hostInstanceId === message.snapshot.hostInstanceId && cursor.sessionId === message.snapshot.sessionId && message.snapshot.sequence < cursor.sequence) return;
-          setProjectPath(message.snapshot.projectPath);
-          eventCursorRef.current = { hostInstanceId: message.snapshot.hostInstanceId, sessionId: message.snapshot.sessionId, sequence: message.snapshot.sequence, refreshing: false };
-          dispatch({ type: "hydrate", snapshot: message.snapshot });
-          setPendingApprovals(message.snapshot.pendingApprovals ?? []);
+          hydrateFromSnapshot(message.snapshot);
+        }
+      } else if (message.type === "sessions-updated") {
+        setSessions(message.sessions);
+        if (message.snapshot !== undefined) {
+          batcher.clear();
+          pendingStartRef.current = null;
+          acceptedStartRef.current = null;
+          hydrateFromSnapshot(message.snapshot);
+        } else if (message.activeSessionId) {
+          setActiveSessionId(message.activeSessionId);
         }
       } else if (message.type === "runtime-config") {
         setRuntimeConfig({ provider: message.provider, model: message.model,
@@ -271,7 +334,13 @@ export function App(): JSX.Element {
 
   useLayoutEffect(() => {
     const node = timelineRef.current;
-    if (node === null || !stuck) return;
+    if (node === null) return;
+    if (pendingScrollTopRef.current !== null) {
+      node.scrollTop = pendingScrollTopRef.current;
+      pendingScrollTopRef.current = null;
+      return;
+    }
+    if (!stuck) return;
     if (typeof requestAnimationFrame === "function") {
       if (autoScrollRafRef.current !== null) cancelAnimationFrame(autoScrollRafRef.current);
       autoScrollRafRef.current = requestAnimationFrame(() => {
@@ -283,7 +352,7 @@ export function App(): JSX.Element {
     } else {
       node.scrollTop = node.scrollHeight;
     }
-  }, [state.items, stuck]);
+  }, [state.items, stuck, activeSessionId]);
 
   useEffect(() => {
     const node = composerRef.current;
@@ -414,8 +483,55 @@ export function App(): JSX.Element {
       eventCursorRef.current = { hostInstanceId: "", sessionId: "", sequence: 0, refreshing: false };
       setRuntimeConfig(null);
       setProjectError("");
+      setSessions([]);
+      setActiveSessionId("");
+      activeSessionIdRef.current = "";
+      setRenamingSessionId(null);
       dispatch({ type: "reset" });
       void api.initialize();
+    }
+  }
+
+  async function createNewSession(): Promise<void> {
+    const api = window.chivgent;
+    if (api?.createSession === undefined || running || !projectPath) return;
+    setProjectError("");
+    const result = await api.createSession({ requestId: nextRequestId() });
+    if (!result.ok) {
+      setProjectError(result.message);
+    }
+  }
+
+  async function selectSession(sessionId: string): Promise<void> {
+    const api = window.chivgent;
+    if (api?.switchSession === undefined || running || sessionId === activeSessionId) return;
+    setProjectError("");
+    setRenamingSessionId(null);
+    const result = await api.switchSession({ requestId: nextRequestId(), sessionId });
+    if (!result.ok) {
+      setProjectError(result.message);
+    }
+  }
+
+  async function commitRenameSession(sessionId: string): Promise<void> {
+    const api = window.chivgent;
+    const trimmed = renameDraft.trim();
+    setRenamingSessionId(null);
+    if (api?.renameSession === undefined || trimmed.length === 0) return;
+    setProjectError("");
+    const result = await api.renameSession({ requestId: nextRequestId(), sessionId, title: trimmed });
+    if (!result.ok) {
+      setProjectError(result.message);
+    }
+  }
+
+  async function toggleArchiveSession(sessionId: string, archived: boolean): Promise<void> {
+    const api = window.chivgent;
+    if (api?.archiveSession === undefined) return;
+    setProjectError("");
+    const result = await api.archiveSession({ requestId: nextRequestId(), sessionId, archived });
+    if (!result.ok) {
+      setProjectError(result.message);
     }
   }
 
@@ -549,6 +665,13 @@ export function App(): JSX.Element {
   const activeProviderDisplay = PROVIDER_LABELS[provider] ?? provider;
   const activeModelDisplay = model.trim() || "默认模型";
   const permissionDisplay = PERMISSION_LABELS[permissionMode];
+  const visibleSessions = useMemo(() => sessions.filter((item) => !item.archived), [sessions]);
+  const archivedSessions = useMemo(() => sessions.filter((item) => item.archived), [sessions]);
+  const currentSessionSummary = useMemo(
+    () => sessions.find((item) => item.sessionId === activeSessionId),
+    [sessions, activeSessionId],
+  );
+  const currentSessionTitle = currentSessionSummary?.title ?? "当前会话";
 
   const setupForm = showSetup ? (
     <form className="model-setup settings-form" data-testid="provider-setup" aria-labelledby="model-setup-title" onSubmit={(event) => {
@@ -595,11 +718,154 @@ export function App(): JSX.Element {
         <button className="new-task" type="button" onClick={() => void chooseProject()} disabled={running}><span>＋</span> {projectPath ? "切换项目目录" : "选择项目目录"}</button>
         {projectPath && <div className="project-path" title={projectPath}>{projectName(projectPath)}</div>}
         <section className="side-block grow">
-          <h2>最近任务</h2>
-          <div className="task current" data-testid="task-row" title="当前会话">
-            <span className={`dot ${statusTone(state)}`} />
-            <span className="task-copy"><span className="task-title">当前会话</span><span className="task-phase" data-testid="run-status">{label}</span></span>
+          <div className="side-block-head">
+            <h2>最近任务</h2>
+            {projectPath && (
+              <button
+                type="button"
+                className="new-session-btn"
+                data-testid="new-session"
+                disabled={running}
+                title="在当前项目新建会话"
+                onClick={() => void createNewSession()}
+              >
+                ＋ 新建
+              </button>
+            )}
           </div>
+          {sessions.length === 0 ? (
+            <div className="task current" data-testid="task-row" title="当前会话">
+              <span className={`dot ${statusTone(state)}`} />
+              <span className="task-copy"><span className="task-title">当前会话</span><span className="task-phase" data-testid="run-status">{label}</span></span>
+            </div>
+          ) : (
+            <div className="session-list" role="list">
+              {visibleSessions.map((item) => {
+                const isActive = item.sessionId === activeSessionId;
+                const isRenaming = renamingSessionId === item.sessionId;
+                return (
+                  <div
+                    key={item.sessionId}
+                    role="listitem"
+                    className={`task session-item ${isActive ? "current" : ""}`}
+                    data-testid={isActive ? "task-row" : `session-row-${item.sessionId}`}
+                    title={item.title}
+                  >
+                    <span className={`dot ${isActive ? statusTone(state) : ""}`} />
+                    {isRenaming ? (
+                      <form
+                        className="session-rename-form"
+                        onSubmit={(event) => {
+                          event.preventDefault();
+                          void commitRenameSession(item.sessionId);
+                        }}
+                      >
+                        <input
+                          className="session-rename-input"
+                          aria-label="重命名会话"
+                          value={renameDraft}
+                          maxLength={MAX_SESSION_TITLE_LENGTH}
+                          autoFocus
+                          onChange={(event) => setRenameDraft(event.target.value)}
+                          onBlur={() => void commitRenameSession(item.sessionId)}
+                          onKeyDown={(event) => {
+                            if (event.key === "Escape") {
+                              event.preventDefault();
+                              setRenamingSessionId(null);
+                            }
+                          }}
+                        />
+                      </form>
+                    ) : (
+                      <button
+                        type="button"
+                        className="task-copy session-select-btn"
+                        disabled={running && !isActive}
+                        onClick={() => void selectSession(item.sessionId)}
+                      >
+                        <span className="task-title">{item.title}</span>
+                        {isActive && <span className="task-phase" data-testid="run-status">{label}</span>}
+                      </button>
+                    )}
+                    {!isRenaming && (
+                      <div className="session-actions">
+                        <button
+                          type="button"
+                          className="session-icon-btn"
+                          aria-label={`重命名 ${item.title}`}
+                          title="重命名"
+                          onClick={() => {
+                            setRenamingSessionId(item.sessionId);
+                            setRenameDraft(item.title);
+                          }}
+                        >
+                          ✎
+                        </button>
+                        {visibleSessions.length > 1 && (
+                          <button
+                            type="button"
+                            className="session-icon-btn"
+                            aria-label={`归档 ${item.title}`}
+                            title="归档"
+                            disabled={running && isActive}
+                            onClick={() => void toggleArchiveSession(item.sessionId, true)}
+                          >
+                            ⊟
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+              {archivedSessions.length > 0 && (
+                <div className="archived-section">
+                  <button
+                    type="button"
+                    className="archived-toggle"
+                    aria-expanded={showArchived}
+                    onClick={() => setShowArchived((open) => !open)}
+                  >
+                    <span>{showArchived ? "▾" : "▸"}</span> 已归档 ({archivedSessions.length})
+                  </button>
+                  {showArchived && archivedSessions.map((item) => {
+                    const isActive = item.sessionId === activeSessionId;
+                    return (
+                      <div
+                        key={item.sessionId}
+                        role="listitem"
+                        className={`task session-item archived ${isActive ? "current" : ""}`}
+                        data-testid={isActive ? "task-row" : `session-row-${item.sessionId}`}
+                        title={item.title}
+                      >
+                        <span className={`dot ${isActive ? statusTone(state) : ""}`} />
+                        <button
+                          type="button"
+                          className="task-copy session-select-btn"
+                          disabled={running && !isActive}
+                          onClick={() => void selectSession(item.sessionId)}
+                        >
+                          <span className="task-title">{item.title}</span>
+                          {isActive && <span className="task-phase" data-testid="run-status">{label}</span>}
+                        </button>
+                        <div className="session-actions">
+                          <button
+                            type="button"
+                            className="session-icon-btn"
+                            aria-label={`取消归档 ${item.title}`}
+                            title="取消归档"
+                            onClick={() => void toggleArchiveSession(item.sessionId, false)}
+                          >
+                            ↺
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
         </section>
         <div className="sidebar-foot">
           <button
@@ -618,7 +884,7 @@ export function App(): JSX.Element {
         {!sidebarOpen && <button className="reopen-sidebar" type="button" aria-label="展开侧栏" title="展开侧栏 (Ctrl+B)" onClick={() => setSidebarOpen(true)}>☰</button>}
         <header className="stage-head">
           <div>
-            <h1>当前会话</h1>
+            <h1>{currentSessionTitle}</h1>
             {projectPath ? <button className="project-identity" type="button" onClick={() => { setCopyPathFeedback(""); setDetailPanel("project"); }}>
               {projectName(projectPath)} <span aria-hidden="true">⌄</span>
             </button> : <p>先选择项目目录</p>}
@@ -838,7 +1104,7 @@ export function App(): JSX.Element {
 }
 
 function isDefinitiveStartRejection(code: string): boolean {
-  return ["bad_request", "busy", "history_write_failed", "project_required", "request_conflict", "request_log_full"].includes(code);
+  return ["bad_request", "busy", "history_write_failed", "project_required", "request_conflict", "request_expired", "request_log_full"].includes(code);
 }
 
 const ReviewDiff = memo(function ReviewDiffImpl({ title, value }: { title: string; value: string }): JSX.Element {

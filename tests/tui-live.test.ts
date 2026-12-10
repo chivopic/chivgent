@@ -284,4 +284,53 @@ describe("createLiveRegion", () => {
     expect(rendered).toContain("Send a follow-up message to continue");
     expect(rendered).toContain("--max-turns");
   });
+
+  it("flushes streamed Markdown tables on turn_end and mid-table cancellation", () => {
+    const terminal = recorder();
+    const answers = recorder();
+    const region = createLiveRegion({
+      stream: terminal.stream,
+      answerStream: answers.stream,
+      width: () => 50,
+      markdown: true,
+      color: false,
+    });
+
+    region.listener(start);
+    region.listener({
+      type: "message_update",
+      turn: 1,
+      delta: "| 模块 | 作用 |\n|---|---|\n| `cli.ts` | 入口与参数解析 |\n",
+    });
+    region.listener({
+      type: "turn_end",
+      turn: 1,
+      message: {
+        role: "assistant",
+        content: "| 模块 | 作用 |\n|---|---|\n| `cli.ts` | 入口与参数解析 |\n",
+        toolCalls: [],
+      },
+      toolResults: [],
+    });
+
+    const completed = answers.written();
+    expect(completed).toContain("┌");
+    expect(completed).toContain("cli.ts");
+    expect(completed).toContain("入口与参数解析");
+    expect(completed).not.toContain("|---|");
+
+    // Cancellation mid-table must still flush buffered rows so output is not lost.
+    answers.chunks.length = 0;
+    region.listener(start);
+    region.listener({
+      type: "message_update",
+      turn: 1,
+      delta: "| A | B |\n|---|---|\n| partial | row",
+    });
+    region.listener({ type: "agent_end", status: "aborted", turnCount: 1, messages: [] });
+
+    expect(answers.written()).toContain("partial");
+    expect(answers.written()).toContain("row");
+    region.stop();
+  });
 });

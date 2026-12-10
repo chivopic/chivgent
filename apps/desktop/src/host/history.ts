@@ -4,8 +4,12 @@ import { join } from "node:path";
 import type { AgentEvent } from "@chivgent/events.ts";
 import type { Message } from "@chivgent/messages.ts";
 import type { AppliedCompaction } from "@chivgent/context/context-manager.ts";
+import { isRequestId, MAX_SESSION_TITLE_LENGTH, type SessionSummary } from "../protocol/messages.js";
 
 const FORMAT_VERSION = 1;
+const DEFAULT_SESSION_TITLE = "默认会话";
+const NEW_SESSION_TITLE = "新会话";
+const AUTO_TITLE_MAX_LENGTH = 36;
 const O_NOFOLLOW_FLAG = constants.O_NOFOLLOW ?? 0;
 const O_NONBLOCK_FLAG = constants.O_NONBLOCK ?? 0;
 const SECRET_VALUE_PATTERN = /(sk-[A-Za-z0-9_-]{12,}|Bearer\s+[A-Za-z0-9._~+/-]+=*|(?:api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret)(["']?\s*[:=]\s*["']?)[^\s,"'}]{6,})/gi;
@@ -32,6 +36,243 @@ export function saveLastProject(directory: string, projectPath: string): void {
   try { writeSync(fd, JSON.stringify({ version: FORMAT_VERSION, projectPath })); fsyncSync(fd); }
   finally { closeSync(fd); }
   renameSync(temp, join(directory, "last-project.json"));
+}
+
+export interface ProjectSessionRecord extends SessionSummary {
+  readonly customTitle?: boolean;
+}
+
+export interface ProjectSessionsIndex {
+  readonly version: 1;
+  readonly projectPath: string;
+  readonly activeSessionId: string;
+  readonly sessions: readonly ProjectSessionRecord[];
+}
+
+export function defaultProjectSessionId(projectPath: string): string {
+  return `session-${projectHash(projectPath)}`;
+}
+
+function projectHash(projectPath: string): string {
+  return createHash("sha256").update(projectPath).digest("hex").slice(0, 24);
+}
+
+function sessionsIndexPath(directory: string, projectPath: string): string {
+  return join(directory, `sessions-${projectHash(projectPath)}.json`);
+}
+
+export function createInitialProjectSessions(projectPath: string, now = Date.now()): ProjectSessionsIndex {
+  const sessionId = defaultProjectSessionId(projectPath);
+  return {
+    version: FORMAT_VERSION,
+    projectPath,
+    activeSessionId: sessionId,
+    sessions: [
+      {
+        sessionId,
+        projectPath,
+        title: DEFAULT_SESSION_TITLE,
+        createdAt: now,
+        updatedAt: now,
+        archived: false,
+        customTitle: false,
+      },
+    ],
+  };
+}
+
+export function loadProjectSessions(directory: string, projectPath: string, now = Date.now()): ProjectSessionsIndex {
+  const bytes = readRegularFile(sessionsIndexPath(directory, projectPath));
+  if (bytes === undefined) {
+    return createInitialProjectSessions(projectPath, now);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bytes.toString("utf8"));
+  } catch {
+    throw new Error("项目会话索引损坏，无法解析。");
+  }
+  if (!isValidProjectSessionsIndex(parsed, projectPath)) {
+    throw new Error("项目会话索引损坏或版本不受支持。");
+  }
+  return parsed;
+}
+
+export function saveProjectSessions(directory: string, index: ProjectSessionsIndex): void {
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const target = sessionsIndexPath(directory, index.projectPath);
+  const temp = join(directory, `.sessions-${projectHash(index.projectPath)}-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}.tmp`);
+  const fd = openSync(temp, "wx", 0o600);
+  try {
+    writeAll(fd, Buffer.from(JSON.stringify(index)));
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  renameSync(temp, target);
+  syncDirectory(directory);
+}
+
+export function createProjectSessionEntry(
+  index: ProjectSessionsIndex,
+  sessionId: string,
+  title: string | undefined,
+  now = Date.now(),
+): ProjectSessionsIndex {
+  if (!isRequestId(sessionId)) throw new Error("会话 ID 格式无效。");
+  if (index.sessions.some((item) => item.sessionId === sessionId)) {
+    throw new Error("会话 ID 已存在。");
+  }
+  const trimmed = title?.trim();
+  const hasCustom = trimmed !== undefined && trimmed.length > 0;
+  const resolvedTitle = hasCustom ? trimmed.slice(0, MAX_SESSION_TITLE_LENGTH) : NEW_SESSION_TITLE;
+  const record: ProjectSessionRecord = {
+    sessionId,
+    projectPath: index.projectPath,
+    title: resolvedTitle,
+    createdAt: now,
+    updatedAt: now,
+    archived: false,
+    customTitle: hasCustom,
+  };
+  return {
+    ...index,
+    activeSessionId: sessionId,
+    sessions: [record, ...index.sessions],
+  };
+}
+
+export function selectProjectSessionEntry(index: ProjectSessionsIndex, sessionId: string): ProjectSessionsIndex {
+  if (!index.sessions.some((item) => item.sessionId === sessionId)) {
+    throw new Error("找不到指定会话。");
+  }
+  return { ...index, activeSessionId: sessionId };
+}
+
+export function renameProjectSessionEntry(
+  index: ProjectSessionsIndex,
+  sessionId: string,
+  title: string,
+  now = Date.now(),
+): ProjectSessionsIndex {
+  const trimmed = title.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_SESSION_TITLE_LENGTH) {
+    throw new Error(`会话名称长度需在 1-${MAX_SESSION_TITLE_LENGTH} 字符之间。`);
+  }
+  let found = false;
+  const sessions = index.sessions.map((item) => {
+    if (item.sessionId !== sessionId) return item;
+    found = true;
+    return { ...item, title: trimmed, updatedAt: Math.max(item.updatedAt, now), customTitle: true };
+  });
+  if (!found) throw new Error("找不到指定会话。");
+  return { ...index, sessions };
+}
+
+export function archiveProjectSessionEntry(
+  index: ProjectSessionsIndex,
+  sessionId: string,
+  archived: boolean,
+  now = Date.now(),
+): { readonly index: ProjectSessionsIndex; readonly switchedActive: boolean } {
+  const target = index.sessions.find((item) => item.sessionId === sessionId);
+  if (target === undefined) throw new Error("找不到指定会话。");
+  if (archived) {
+    const remainingUnarchived = index.sessions.filter((item) => !item.archived && item.sessionId !== sessionId);
+    if (remainingUnarchived.length === 0) {
+      throw new Error("至少保留一个未归档会话。");
+    }
+  }
+  const sessions = index.sessions.map((item) =>
+    item.sessionId === sessionId ? { ...item, archived, updatedAt: Math.max(item.updatedAt, now) } : item,
+  );
+  let activeSessionId = index.activeSessionId;
+  let switchedActive = false;
+  if (archived && activeSessionId === sessionId) {
+    const nextActive = sessions
+      .filter((item) => !item.archived)
+      .sort((a, b) => b.updatedAt - a.updatedAt)[0];
+    if (nextActive === undefined) throw new Error("至少保留一个未归档会话。");
+    activeSessionId = nextActive.sessionId;
+    switchedActive = true;
+  }
+  return { index: { ...index, activeSessionId, sessions }, switchedActive };
+}
+
+export function touchProjectSessionEntry(
+  index: ProjectSessionsIndex,
+  sessionId: string,
+  prompt: string | undefined,
+  now = Date.now(),
+): ProjectSessionsIndex {
+  const derived = prompt === undefined ? undefined : deriveSessionTitle(prompt);
+  const sessions = index.sessions.map((item) => {
+    if (item.sessionId !== sessionId) return item;
+    const shouldAutoTitle =
+      derived !== undefined &&
+      item.customTitle !== true &&
+      (item.title === DEFAULT_SESSION_TITLE || item.title === NEW_SESSION_TITLE);
+    return {
+      ...item,
+      ...(shouldAutoTitle ? { title: derived } : {}),
+      updatedAt: Math.max(item.updatedAt, now),
+    };
+  });
+  return { ...index, sessions };
+}
+
+export function toPublicSessionSummaries(index: ProjectSessionsIndex): SessionSummary[] {
+  return [...index.sessions]
+    .sort((a, b) => {
+      if (a.archived !== b.archived) return a.archived ? 1 : -1;
+      return b.updatedAt - a.updatedAt;
+    })
+    .map(({ sessionId, projectPath, title, createdAt, updatedAt, archived }) => ({
+      sessionId,
+      projectPath,
+      title,
+      createdAt,
+      updatedAt,
+      archived,
+    }));
+}
+
+function deriveSessionTitle(prompt: string): string | undefined {
+  const cleaned = prompt.replace(/\s+/g, " ").trim();
+  if (cleaned.length === 0) return undefined;
+  if (cleaned.length <= AUTO_TITLE_MAX_LENGTH) return cleaned;
+  return `${cleaned.slice(0, AUTO_TITLE_MAX_LENGTH - 1)}…`;
+}
+
+function isValidProjectSessionsIndex(value: unknown, expectedProjectPath: string): value is ProjectSessionsIndex {
+  if (typeof value !== "object" || value === null) return false;
+  const item = value as Record<string, unknown>;
+  if (item.version !== FORMAT_VERSION || item.projectPath !== expectedProjectPath || !isRequestId(item.activeSessionId) || !Array.isArray(item.sessions) || item.sessions.length === 0) {
+    return false;
+  }
+  const seen = new Set<string>();
+  for (const entry of item.sessions) {
+    if (typeof entry !== "object" || entry === null) return false;
+    const record = entry as Record<string, unknown>;
+    if (
+      !isRequestId(record.sessionId) ||
+      seen.has(record.sessionId) ||
+      record.projectPath !== expectedProjectPath ||
+      typeof record.title !== "string" ||
+      record.title.length === 0 ||
+      record.title.length > MAX_SESSION_TITLE_LENGTH ||
+      typeof record.createdAt !== "number" ||
+      !Number.isSafeInteger(record.createdAt) ||
+      typeof record.updatedAt !== "number" ||
+      !Number.isSafeInteger(record.updatedAt) ||
+      typeof record.archived !== "boolean" ||
+      (record.customTitle !== undefined && typeof record.customTitle !== "boolean")
+    ) {
+      return false;
+    }
+    seen.add(record.sessionId);
+  }
+  return seen.has(item.activeSessionId);
 }
 
 export interface HistoryEvent {
@@ -90,10 +331,10 @@ export class DesktopHistory {
   private readonly cachedEvents: HistoryEvent[] = [];
   private cachedSnapshot: LoadedHistory | undefined;
 
-  private constructor(directory: string, projectPath: string, entries: Entry[], lockFd: number, corruption: "tail" | "middle" | "uncertain" | null) {
+  private constructor(directory: string, projectPath: string, sessionId: string, entries: Entry[], lockFd: number, corruption: "tail" | "middle" | "uncertain" | null) {
     this.directory = directory;
     this.projectPath = projectPath;
-    this.sessionId = `session-${createHash("sha256").update(projectPath).digest("hex").slice(0, 24)}`;
+    this.sessionId = sessionId;
     this.logPath = join(directory, `${this.sessionId}.jsonl`);
     this.intentPath = join(directory, `${this.sessionId}.intent`);
     this.lockPath = join(directory, `${this.sessionId}.lock`);
@@ -106,9 +347,10 @@ export class DesktopHistory {
     if (this.corruption === null && !existsSync(this.logPath)) closeSync(openSync(this.logPath, "wx", 0o600));
   }
 
-  static open(directory: string, projectPath: string): DesktopHistory {
+  static open(directory: string, projectPath: string, requestedSessionId?: string): DesktopHistory {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
-    const sessionId = `session-${createHash("sha256").update(projectPath).digest("hex").slice(0, 24)}`;
+    const sessionId = requestedSessionId ?? defaultProjectSessionId(projectPath);
+    if (!isRequestId(sessionId)) throw new Error("会话 ID 格式无效。");
     const lockPath = join(directory, `${sessionId}.lock`);
     const lockFd = acquireLock(lockPath, sessionId);
     try {
@@ -117,7 +359,7 @@ export class DesktopHistory {
       const logPath = join(directory, `${sessionId}.jsonl`);
       const intent = readIntent(join(directory, `${sessionId}.intent`));
       const loaded = readEntries(logPath, intent === undefined ? undefined : intent.offset);
-      return new DesktopHistory(directory, projectPath, loaded.entries, lockFd, intent === undefined ? loaded.corruption : "uncertain");
+      return new DesktopHistory(directory, projectPath, sessionId, loaded.entries, lockFd, intent === undefined ? loaded.corruption : "uncertain");
     }
     catch (error) {
       try { closeSync(lockFd); } catch { /* Preserve the original failure. */ }
