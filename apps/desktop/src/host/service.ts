@@ -13,6 +13,8 @@ import {
   acceptedRequestLimit,
   DESKTOP_PROTOCOL_VERSION,
   HOST_CAPABILITIES,
+  requestReplayWindowMs,
+  retiredRequestLimit,
   validateMainToHost,
   type HostToMain,
   type InitializedMessage,
@@ -25,6 +27,8 @@ import { readProviderAvailability, validateDeepSeekKey } from "./providers.js";
 import type { DeepSeekCredentialCodec } from "../protocol/credentials.js";
 import { resolveDesktopProvider } from "@chivgent/runtime/desktop-runtime.ts";
 
+export type AcceptedStartStatus = "running" | "completed" | "interrupted" | "unknown";
+
 export interface AcceptedStart {
   readonly requestId: string;
   readonly runId: string;
@@ -33,6 +37,10 @@ export interface AcceptedStart {
   readonly provider?: string;
   readonly model?: string;
   readonly permissionMode?: "read-only" | "ask-first" | "workspace";
+  readonly fingerprint: string;
+  readonly acceptedAt: number;
+  status: AcceptedStartStatus;
+  finishedAt?: number;
 }
 
 export interface HostServiceOptions {
@@ -47,6 +55,10 @@ export interface HostServiceOptions {
   readonly deepSeekCredentialCodec?: DeepSeekCredentialCodec;
   readonly providerEnvironment?: NodeJS.ProcessEnv;
   readonly permissionMode?: "read-only" | "ask-first" | "workspace";
+  readonly maxAcceptedRequests?: number;
+  readonly maxRetiredRequests?: number;
+  readonly requestReplayWindowMs?: number;
+  readonly now?: () => number;
 }
 
 export interface RuntimeSession {
@@ -88,6 +100,11 @@ export class HostService {
   private readonly defaultProvider: string;
   private readonly compatibleBaseURL: string | undefined;
   private readonly accepted = new Map<string, AcceptedStart>();
+  private readonly retired = new Map<string, string>();
+  private readonly maxAcceptedRequests: number;
+  private readonly maxRetiredRequests: number;
+  private readonly replayWindowMs: number;
+  private readonly now: () => number;
   private active: ActiveRun | undefined;
   private sequence = 0;
   private closed = false;
@@ -123,6 +140,10 @@ export class HostService {
     this.permissionMode = options.permissionMode ?? "read-only";
     this.defaultProvider = options.defaultProvider || "openai";
     this.compatibleBaseURL = safeEndpoint(options.compatibleBaseURL);
+    this.maxAcceptedRequests = normalizePositiveInt(options.maxAcceptedRequests, acceptedRequestLimit());
+    this.maxRetiredRequests = normalizeNonNegativeInt(options.maxRetiredRequests, retiredRequestLimit());
+    this.replayWindowMs = normalizeNonNegativeInt(options.requestReplayWindowMs, requestReplayWindowMs());
+    this.now = options.now ?? (() => Date.now());
     this.instanceId = `host-${this.createId()}`;
   }
 
@@ -256,14 +277,35 @@ export class HostService {
   }
 
   private start(request: StartRequest): void {
+    const now = this.now();
+    const fingerprint = requestFingerprint(request, this.projectPath);
     const previous = this.accepted.get(request.requestId);
     if (previous !== undefined) {
-      if (previous.prompt !== request.prompt || previous.projectPath !== this.projectPath || previous.provider !== request.provider || previous.model !== request.model || previous.permissionMode !== request.permissionMode) {
+      if (
+        previous.fingerprint !== fingerprint ||
+        previous.prompt !== request.prompt ||
+        previous.projectPath !== this.projectPath ||
+        previous.provider !== request.provider ||
+        previous.model !== request.model ||
+        previous.permissionMode !== request.permissionMode
+      ) {
         this.send({
           type: "error",
           requestId: request.requestId,
           code: "request_conflict",
           message: "This requestId was already accepted with a different prompt.",
+        });
+        return;
+      }
+      if (this.isReplayExpired(previous, now)) {
+        if (this.retired.size < this.maxRetiredRequests) {
+          this.retireAccepted(previous);
+        }
+        this.send({
+          type: "error",
+          requestId: request.requestId,
+          code: "request_expired",
+          message: "This requestId is outside the deduplication retry window. Check session status before submitting a new request.",
         });
         return;
       }
@@ -275,12 +317,22 @@ export class HostService {
       });
       return;
     }
-    if (this.accepted.size >= acceptedRequestLimit()) {
+    const retiredFingerprint = this.retired.get(hashRequestId(request.requestId));
+    if (retiredFingerprint !== undefined) {
+      if (retiredFingerprint !== fingerprint) {
+        this.send({
+          type: "error",
+          requestId: request.requestId,
+          code: "request_conflict",
+          message: "This requestId was already accepted with a different prompt.",
+        });
+        return;
+      }
       this.send({
         type: "error",
         requestId: request.requestId,
-        code: "request_log_full",
-        message: "The host cannot accept another start until it restarts.",
+        code: "request_expired",
+        message: "This requestId is outside the deduplication retry window. Check session status before submitting a new request.",
       });
       return;
     }
@@ -297,6 +349,16 @@ export class HostService {
       this.send({ type: "error", requestId: request.requestId, code: "project_required", message: "请先选择项目目录。" });
       return;
     }
+    this.reclaimSettledRequests(now);
+    if (this.accepted.size >= this.maxAcceptedRequests) {
+      this.send({
+        type: "error",
+        requestId: request.requestId,
+        code: "request_log_full",
+        message: "The host cannot safely track another start request until it restarts.",
+      });
+      return;
+    }
 
     const runId = `run-${this.createId()}`;
     const accepted: AcceptedStart = {
@@ -307,6 +369,9 @@ export class HostService {
       ...(request.provider === undefined ? {} : { provider: request.provider }),
       ...(request.model === undefined ? {} : { model: request.model }),
       ...(request.permissionMode === undefined ? {} : { permissionMode: request.permissionMode }),
+      fingerprint,
+      acceptedAt: now,
+      status: "running",
     };
     this.accepted.set(request.requestId, accepted);
     try {
@@ -352,6 +417,7 @@ export class HostService {
       });
     };
 
+    let settledStatus: AcceptedStartStatus = "unknown";
     const run = async (): Promise<void> => {
       if (this.createSession !== undefined) {
         let profile: DesktopProviderProfile | undefined;
@@ -361,6 +427,7 @@ export class HostService {
             controller.signal,
           );
           if (profileResult.aborted) {
+            settledStatus = "interrupted";
             this.send({ type: "error", requestId: request.requestId, runId, code: "cancelled", message: "运行已停止。" });
             return;
           }
@@ -383,11 +450,13 @@ export class HostService {
             mode === "read-only" ? undefined : mode, approval, profile);
           const initialized = await awaitWithAbort(pendingSession, controller.signal);
           if (initialized.aborted) {
+            settledStatus = "interrupted";
             void pendingSession.then((late) => closeRuntimeSession(late)).catch(() => {});
             this.send({ type: "error", requestId: request.requestId, runId, code: "cancelled", message: "运行已停止。" });
             return;
           }
           if (this.active?.runId !== runId || controller.signal.aborted || this.closed) {
+            settledStatus = "interrupted";
             await closeRuntimeSession(initialized.value);
             return;
           }
@@ -398,6 +467,7 @@ export class HostService {
             ...(baseURL === undefined ? {} : { baseURL }) });
         }
         if (controller.signal.aborted) {
+          settledStatus = "interrupted";
           this.send({ type: "error", requestId: request.requestId, runId, code: "cancelled", message: "运行已取消。" });
           return;
         }
@@ -410,6 +480,7 @@ export class HostService {
           this.loadedHistory = this.history?.snapshot() ?? this.loadedHistory;
           const terminal = findLastTerminalEvent(this.timelineEvents, runId);
           const status = terminal?.event.type === "agent_end" && terminal.event.status === "completed" ? "completed" : "interrupted";
+          settledStatus = status;
           this.history?.saveRun({ type: "run", runId, prompt: request.prompt, status });
         } finally {
           unsubscribe();
@@ -418,11 +489,13 @@ export class HostService {
           await closeRuntimeSession(current);
         }
       } else {
-        await this.createAgent(onEvent, this.projectPath).run(request.prompt, { signal: controller.signal });
+        const result = await this.createAgent(onEvent, this.projectPath).run(request.prompt, { signal: controller.signal });
+        settledStatus = result.status === "completed" ? "completed" : result.status === "aborted" ? "interrupted" : "unknown";
       }
     };
     void run()
       .catch((error: unknown) => {
+        settledStatus = "unknown";
         try { this.history?.saveRun({ type: "run", runId, prompt: request.prompt, status: "unknown" }); } catch { /* The error message below keeps the failure visible. */ }
         this.send({
           type: "error",
@@ -433,6 +506,8 @@ export class HostService {
         });
       })
       .finally(() => {
+        accepted.status = settledStatus;
+        accepted.finishedAt = this.now();
         this.cancelPendingApprovals();
         this.approvalBroker = undefined;
         if (this.active?.runId === runId) {
@@ -440,6 +515,35 @@ export class HostService {
         }
         resolveDone();
       });
+  }
+
+  private isReplayExpired(entry: AcceptedStart, now: number): boolean {
+    if (entry.status === "running" || entry.finishedAt === undefined) return false;
+    return now - entry.finishedAt > this.replayWindowMs;
+  }
+
+  private retireAccepted(entry: AcceptedStart): void {
+    this.accepted.delete(entry.requestId);
+    this.retired.set(hashRequestId(entry.requestId), entry.fingerprint);
+  }
+
+  private reclaimSettledRequests(now: number): void {
+    for (const entry of [...this.accepted.values()]) {
+      if (this.retired.size >= this.maxRetiredRequests) return;
+      if (this.isReplayExpired(entry, now)) {
+        this.retireAccepted(entry);
+      }
+    }
+    if (this.accepted.size < this.maxAcceptedRequests) return;
+    const settled = [...this.accepted.values()]
+      .filter((entry) => entry.status !== "running")
+      .sort((a, b) => (a.finishedAt ?? a.acceptedAt) - (b.finishedAt ?? b.acceptedAt));
+    for (const entry of settled) {
+      if (this.accepted.size < this.maxAcceptedRequests || this.retired.size >= this.maxRetiredRequests) {
+        return;
+      }
+      this.retireAccepted(entry);
+    }
   }
 
   private async saveProviderProfile(request: SaveProviderProfileRequest): Promise<void> {
@@ -685,6 +789,30 @@ function maxEventSequence(base: number, events: readonly HistoryEvent[]): number
     if (seq > max) max = seq;
   }
   return max;
+}
+
+function hashRequestId(requestId: string): string {
+  return createHash("sha256").update(requestId).digest("hex").slice(0, 32);
+}
+
+function requestFingerprint(request: StartRequest, projectPath: string | undefined): string {
+  return createHash("sha256")
+    .update(JSON.stringify([
+      request.prompt,
+      projectPath ?? null,
+      request.provider ?? null,
+      request.model ?? null,
+      request.permissionMode ?? null,
+    ]))
+    .digest("hex");
+}
+
+function normalizePositiveInt(value: number | undefined, fallback: number): number {
+  return value !== undefined && Number.isSafeInteger(value) && value > 0 ? value : fallback;
+}
+
+function normalizeNonNegativeInt(value: number | undefined, fallback: number): number {
+  return value !== undefined && Number.isSafeInteger(value) && value >= 0 ? value : fallback;
 }
 
 function readRequestId(value: unknown): string | undefined {
