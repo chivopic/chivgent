@@ -1,3 +1,4 @@
+import { boxRule, closeBox, layoutFooter } from "./chrome.js";
 import { displayWidth, fitLine, terminalText } from "./text.js";
 
 const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
@@ -165,36 +166,10 @@ const DIM = "\u001b[2m";
 const YELLOW = "\u001b[33m";
 const BOLD_CYAN = "\u001b[1;36m";
 
-function boxRule(left: string, right: string, width: number): string {
-  return `${left}${"─".repeat(Math.max(0, width - displayWidth(left) - displayWidth(right)))}${right}`;
-}
-
-function closeBox(left: string, inner: string, innerWidth: number, right: string): string {
-  return `${left}${inner}${" ".repeat(Math.max(0, innerWidth - displayWidth(inner)))}${right}`;
-}
-
-/**
- * Provider and model sit on the left while the mode hint aligns to the right.
- * When the line is tight, the mode hint stays whole and the model name shrinks.
- */
 function composeFooter(identity: string | undefined, status: string, columns: number, color = false): string {
-  const width = Math.max(0, Math.floor(columns));
-  if (width === 0) return "";
-  const cleanStatus = terminalText(status).replace(/\n/g, " ");
-  const cleanIdentity = identity === undefined ? "" : terminalText(identity).replace(/\n/g, " ");
-  const paintStatus = (value: string): string => (color && value.length > 0 ? `${DIM}${value}${RESET}` : value);
-  if (cleanIdentity.length === 0) return paintStatus(fitLine(cleanStatus, width));
-  const statusWidth = displayWidth(cleanStatus);
-  if (statusWidth >= width) return paintStatus(fitLine(cleanStatus, width));
-  const identityWidth = displayWidth(cleanIdentity);
-  const minGap = 2;
-  if (identityWidth + minGap + statusWidth <= width) {
-    const gap = width - identityWidth - statusWidth;
-    return `${cleanIdentity}${" ".repeat(gap)}${paintStatus(cleanStatus)}`;
-  }
-  const room = width - statusWidth - minGap;
-  if (room < 2) return paintStatus(cleanStatus);
-  return `${fitLine(cleanIdentity, room)}${" ".repeat(minGap)}${paintStatus(cleanStatus)}`;
+  const layout = layoutFooter(identity, status, columns);
+  if (!color || layout.status.length === 0) return layout.plain;
+  return `${layout.identity}${layout.gap}${DIM}${layout.status}${RESET}`;
 }
 
 /** Fixed-height rounded composer viewport; keeps caret in frame on small terminals. */

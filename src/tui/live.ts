@@ -28,6 +28,14 @@ export interface LiveRegionOptions {
   readonly animate?: boolean;
   /** Wrap frame updates in DEC Mode 2026 synchronized output sequences. */
   readonly synchronizedOutput?: boolean;
+  /** Hide the terminal cursor while the live region is visible. */
+  readonly hideCursor?: boolean;
+  /** Frame the live status inside the docked rounded box. Defaults to true. */
+  readonly framed?: boolean;
+  /** Active provider and model shown in the docked footer below the box. */
+  readonly footerIdentity?: () => string | undefined;
+  /** Active mode label shown in the docked footer below the box. */
+  readonly footerStatus?: () => string | undefined;
   /** Format interactive answers, never change piped or machine-readable output. */
   readonly markdown?: boolean;
 }
@@ -56,9 +64,11 @@ export interface LiveRegion {
 export function createLiveRegion(options: LiveRegionOptions): LiveRegion {
   const clock = options.now ?? (() => Date.now());
   const animate = options.animate ?? true;
+  const framed = options.framed ?? true;
   const painter = new Painter({
     stream: options.stream,
     ...(options.synchronizedOutput === undefined ? {} : { synchronizedOutput: options.synchronizedOutput }),
+    ...(options.hideCursor === undefined ? {} : { hideCursor: options.hideCursor }),
   });
   let state: ViewState = EMPTY_STATE;
   let timer: NodeJS.Timeout | undefined;
@@ -77,12 +87,17 @@ export function createLiveRegion(options: LiveRegionOptions): LiveRegion {
         }
       : state;
     const elapsedMs = viewState.run === undefined ? 0 : now - viewState.run.startedAt;
+    const footerIdentity = options.footerIdentity?.();
+    const footerStatus = options.footerStatus?.();
     const lines = layoutView(viewState, {
       // Leave one cell spare to avoid a terminal's pending autowrap state.
       width: Math.max(1, options.width() - 1),
       height: Math.max(1, (options.height?.() ?? 24) - 2),
       now,
       animate,
+      framed,
+      ...(footerIdentity === undefined ? {} : { footerIdentity }),
+      ...(footerStatus === undefined ? {} : { footerStatus }),
     }).map(line => styleLiveLine(line, elapsedMs, options.color === true, animate));
     painter.render(lines);
   };
@@ -107,7 +122,7 @@ export function createLiveRegion(options: LiveRegionOptions): LiveRegion {
   return {
     listener: (event: AgentEvent): void => {
       if (event.type === "plan_update") {
-        painter.clear();
+        painter.clear({ keepCursorHidden: true });
         const done = event.plan.filter(step => step.status === "completed").length;
         options.stream.write(`${fitLine(`Plan · ${done}/${event.plan.length} completed`, Math.max(1, options.width() - 1))}\n`);
         for (const item of event.plan) {
@@ -121,7 +136,7 @@ export function createLiveRegion(options: LiveRegionOptions): LiveRegion {
           const lastNewline = pendingStreamBuffer.lastIndexOf("\n");
           const completedChunk = pendingStreamBuffer.slice(0, lastNewline);
           pendingStreamBuffer = pendingStreamBuffer.slice(lastNewline + 1);
-          painter.clear();
+          painter.clear({ keepCursorHidden: true });
           const lines = completedChunk.split("\n");
           for (const line of lines) {
             const formatted = options.markdown ? formatter.formatLine(line) : line;
@@ -134,7 +149,7 @@ export function createLiveRegion(options: LiveRegionOptions): LiveRegion {
         // The finished turn moves into the terminal's own scrollback: the
         // region is erased first so the transcript lands where it was, then
         // the region is drawn again below it.
-        painter.clear();
+        painter.clear({ keepCursorHidden: true });
         if (options.answerStream !== undefined && streamedInThisTurn) {
           if (pendingStreamBuffer.length > 0) {
             const formatted = options.markdown ? formatter.formatLine(pendingStreamBuffer) : pendingStreamBuffer;

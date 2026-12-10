@@ -13,6 +13,7 @@ import {
 } from "./cli-options.js";
 import { createEventRenderer, createJsonEventWriter } from "./render.js";
 import { welcome } from "./tui/welcome.js";
+import { formatFooterIdentity, permissionModeLabel } from "./tui/chrome.js";
 import { fitLine, fitLineTail, terminalText, displayWidth } from "./tui/text.js";
 import { createLiveRegion, terminalWidth } from "./tui/live.js";
 import { terminalColorEnabled, useTui } from "./tui/selection.js";
@@ -354,6 +355,8 @@ export async function main(argv: readonly string[]): Promise<number> {
   // In TUI mode the live region *is* the renderer: it owns both the region and
   // the transcript it flushes to scrollback, so attaching the append-only
   // renderer as well would print every answer twice.
+  let currentSession = session;
+  const stderrInteractive = process.stderr.isTTY === true && process.env.TERM !== "dumb";
   const liveRegion = richTui
     ? createLiveRegion({
         stream: process.stderr,
@@ -362,7 +365,15 @@ export async function main(argv: readonly string[]): Promise<number> {
         answerStream: process.stdout,
         markdown: process.stdout.isTTY === true && process.env.TERM !== "dumb",
         color: terminalColorEnabled(process.stderr.isTTY === true, process.env),
-        synchronizedOutput: process.stderr.isTTY === true && process.env.TERM !== "dumb",
+        synchronizedOutput: stderrInteractive,
+        hideCursor: stderrInteractive,
+        footerIdentity: () => {
+          const current = modelSelection();
+          return formatFooterIdentity(current.provider, current.model);
+        },
+        ...(permissionPolicy === undefined ? {} : {
+          footerStatus: () => permissionModeLabel(currentSession.planMode === true, permissionPolicy.mode),
+        }),
       })
     : undefined;
   const renderer = options.json
@@ -384,6 +395,7 @@ export async function main(argv: readonly string[]): Promise<number> {
   let hasAttachedSession = false;
   const attachSession = (target: AgentSession): void => {
     detachSession();
+    currentSession = target;
     if (hasAttachedSession) liveRegion?.reset();
     const detachRender = target.subscribe(options.json
       ? createJsonEventWriter(process.stdout, target.header())

@@ -49,7 +49,8 @@ const session = new AgentSession({ cwd: process.cwd(), agent: {
 const useColor = process.env.NO_COLOR === undefined && process.env.TERM !== 'dumb';
 const region = createLiveRegion({ stream: process.stderr, answerStream: process.stdout,
   width: () => terminalWidth(process.stderr), height: () => process.stderr.rows || 24,
-  color: useColor, synchronizedOutput: true });
+  color: useColor, synchronizedOutput: true, hideCursor: true,
+  footerIdentity: () => 'offline · stub' });
 session.subscribe(region.listener);
 process.stderr.on('resize', region.resized);
 try {
