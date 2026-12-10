@@ -32,10 +32,9 @@ describe("pruned TUI slash commands", () => {
       "clear",
       "compact",
       "permissions",
-      "provider",
       "model",
-      "endpoint",
       "login",
+      "logout",
       "exit",
     ]);
     expect(BUILT_IN_COMMANDS).not.toContain("compose");
@@ -45,7 +44,8 @@ describe("pruned TUI slash commands", () => {
     expect(BUILT_IN_COMMANDS).not.toContain("session");
     expect(BUILT_IN_COMMANDS).not.toContain("tools");
     expect(BUILT_IN_COMMANDS).not.toContain("quit");
-    expect(BUILT_IN_COMMANDS).not.toContain("logout");
+    expect(BUILT_IN_COMMANDS).not.toContain("provider");
+    expect(BUILT_IN_COMMANDS).not.toContain("endpoint");
   });
 
   it("provides concise descriptions for every built-in command", () => {
@@ -96,7 +96,7 @@ describe("pruned TUI slash commands", () => {
     expect(offOutcome).toEqual({ kind: "plan", enabled: false });
   });
 
-  it("supports /login logout as an alias for subscription sign-out", () => {
+  it("supports /login logout as an alias for /logout", () => {
     const outcome = handleSlashCommand("/login logout", {
       session: dummySession(),
       write: () => {},
@@ -108,7 +108,7 @@ describe("pruned TUI slash commands", () => {
         signOut: async () => undefined,
       },
     });
-    expect(outcome).toEqual({ kind: "login", providerArgument: "__logout__" });
+    expect(outcome).toEqual({ kind: "logout", providerArgument: "" });
   });
 
   it("caps visible suggestions in editorFrame to avoid squashing prompt editor", () => {

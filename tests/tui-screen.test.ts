@@ -24,7 +24,7 @@ describe("rendered input line", () => {
     const run = runRepl({ session: session(), ...screen, stderr: screen.output, tui: true });
     try {
       screen.input.write("/");
-      await vi.waitFor(() => expect(screen.bytes()).toContain("/provider"));
+      await vi.waitFor(() => expect(screen.bytes()).toContain("/model"));
       await screen.flush();
       expect(screen.visible().join("\n")).toContain("› /");
       screen.input.write("help");
@@ -91,7 +91,7 @@ describe("rendered input line", () => {
       banner: Array.from({ length: 18 }, (_, index) => `history ${index}\n`).join("") });
     try {
       screen.input.write("/");
-      await vi.waitFor(() => expect(screen.bytes()).toContain("/provider"));
+      await vi.waitFor(() => expect(screen.bytes()).toContain("/model"));
       await screen.flush();
       expect(screen.visible().join("\n")).toContain("› /");
       screen.input.write("help");
@@ -107,7 +107,7 @@ describe("rendered input line", () => {
       screen.output.write("shell$ ");
       await screen.flush();
       expect(screen.visible()).toContain("shell$ ");
-      expect(screen.visible().join("\n")).not.toContain("/provider");
+      expect(screen.visible().join("\n")).not.toContain("/model");
     } finally { screen.input.end(); await run; screen.dispose(); }
   });
 

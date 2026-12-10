@@ -22,6 +22,67 @@ export function defaultAuthFile(
   return path.join(home, "auth.json");
 }
 
+/** Returns a secret-safe masked hint for diagnostics and TUI labels. */
+export function maskSecret(secret: string): string {
+  const trimmed = secret.trim();
+  if (trimmed.length < 10) {
+    return "••••";
+  }
+  return `${trimmed.slice(0, 3)}…${trimmed.slice(-4)}`;
+}
+
+function parseAuthObject(contents: string, filePath: string): Record<string, string> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(contents);
+  } catch (error: unknown) {
+    throw new AuthFileError(
+      `The auth file at ${filePath} is not valid JSON.`,
+      { cause: error },
+    );
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new AuthFileError(
+      `The auth file at ${filePath} must contain a JSON object keyed by Provider id.`,
+    );
+  }
+
+  const keys: Record<string, string> = {};
+  for (const [providerId, value] of Object.entries(parsed)) {
+    const apiKey = readApiKey(value);
+    if (apiKey === undefined) {
+      throw new AuthFileError(
+        `The auth file entry for "${providerId}" must be a string or {"type":"api_key","key":"..."}.`,
+      );
+    }
+    keys[providerId] = apiKey;
+  }
+  return keys;
+}
+
+/**
+ * Reads all stored API keys from `<chivgent home>/auth.json`.
+ * Returns an empty object only when the file does not exist; unreadable or
+ * malformed files throw `AuthFileError` instead of pretending to be empty.
+ */
+export async function readStoredApiKeys(
+  filePath: string = defaultAuthFile(),
+): Promise<Readonly<Record<string, string>>> {
+  let contents: string;
+  try {
+    contents = await readFile(filePath, "utf8");
+  } catch (error: unknown) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return {};
+    }
+    throw new AuthFileError(
+      `Could not read the auth file at ${filePath}.`,
+      { cause: error },
+    );
+  }
+  return parseAuthObject(contents, filePath);
+}
+
 /**
  * Reads API keys from `<chivgent home>/auth.json`.
  *
@@ -52,40 +113,11 @@ export class FileCredentialSource implements CredentialSource {
       );
     }
 
-    const entry = this.parse(contents)[provider.id];
+    const entry = parseAuthObject(contents, this.filePath)[provider.id];
     if (entry === undefined) {
       return undefined;
     }
     return { apiKey: entry, origin: this.filePath };
-  }
-
-  private parse(contents: string): Record<string, string> {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(contents);
-    } catch (error: unknown) {
-      throw new AuthFileError(
-        `The auth file at ${this.filePath} is not valid JSON.`,
-        { cause: error },
-      );
-    }
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-      throw new AuthFileError(
-        `The auth file at ${this.filePath} must contain a JSON object keyed by Provider id.`,
-      );
-    }
-
-    const keys: Record<string, string> = {};
-    for (const [providerId, value] of Object.entries(parsed)) {
-      const apiKey = readApiKey(value);
-      if (apiKey === undefined) {
-        throw new AuthFileError(
-          `The auth file entry for "${providerId}" must be a string or {"type":"api_key","key":"..."}.`,
-        );
-      }
-      keys[providerId] = apiKey;
-    }
-    return keys;
   }
 
   private async warnOnLoosePermissions(): Promise<void> {
@@ -149,6 +181,53 @@ export async function writeApiKey(
     encoding: "utf8",
     mode: 0o600,
   });
+}
+
+/**
+ * Removes one Provider's stored key from the auth file, keeping the others.
+ * Returns true if an entry existed and was removed, false if none was present.
+ */
+export async function removeApiKey(
+  providerId: string,
+  filePath: string = defaultAuthFile(),
+): Promise<boolean> {
+  if (typeof providerId !== "string" || providerId.length === 0) {
+    throw new TypeError("providerId must be a non-empty string.");
+  }
+
+  let existing: Record<string, unknown>;
+  try {
+    const parsed: unknown = JSON.parse(await readFile(filePath, "utf8"));
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw new AuthFileError(
+        `The auth file at ${filePath} must contain a JSON object keyed by Provider id; refusing to modify it.`,
+      );
+    }
+    existing = parsed as Record<string, unknown>;
+  } catch (error: unknown) {
+    if (error instanceof AuthFileError) {
+      throw error;
+    }
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return false;
+    }
+    throw new AuthFileError(
+      `Could not read the existing auth file at ${filePath}; fix or remove it first.`,
+      { cause: error },
+    );
+  }
+
+  if (!Object.prototype.hasOwnProperty.call(existing, providerId)) {
+    return false;
+  }
+
+  delete existing[providerId];
+  await mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  await writeFile(filePath, `${JSON.stringify(existing, null, 2)}\n`, {
+    encoding: "utf8",
+    mode: 0o600,
+  });
+  return true;
 }
 
 function readApiKey(value: unknown): string | undefined {

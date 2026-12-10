@@ -32,9 +32,9 @@ const WORDMARK_RIGHT = [
 ] as const;
 
 function setupHint(options: WelcomeOptions): string | undefined {
-  if (options.setupIssue === "model") return "Set a model with /model MODEL";
+  if (options.setupIssue === "model") return "Set a model with /model";
   if (options.setupIssue === "base-url") return "Set the API URL with /endpoint URL";
-  if (options.signedOut) return "Set up a Provider with /provider";
+  if (options.signedOut) return "Connect a model with /login";
   return undefined;
 }
 

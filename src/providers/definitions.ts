@@ -18,6 +18,8 @@ export interface ProviderDefinition {
   readonly modelEnvKeys: readonly string[];
   /** Used when neither --model nor an environment variable supplies one. */
   readonly defaultModel?: string;
+  /** Curated models surfaced in the interactive /model picker and completions. */
+  readonly suggestedModels?: readonly string[];
   /** Environment variables searched in order for a base URL override. */
   readonly baseUrlEnvKeys: readonly string[];
   readonly defaultBaseURL?: string;
@@ -39,6 +41,7 @@ function compatibleProvider(definition: {
   readonly modelEnvKeys: readonly string[];
   readonly defaultBaseURL: string;
   readonly defaultModel?: string;
+  readonly suggestedModels?: readonly string[];
 }): ProviderDefinition {
   return {
     id: definition.id,
@@ -47,6 +50,9 @@ function compatibleProvider(definition: {
     ...(definition.defaultModel === undefined
       ? {}
       : { defaultModel: definition.defaultModel }),
+    ...(definition.suggestedModels === undefined
+      ? {}
+      : { suggestedModels: definition.suggestedModels }),
     baseUrlEnvKeys: [],
     defaultBaseURL: definition.defaultBaseURL,
     requiresModel: definition.defaultModel === undefined,
@@ -68,6 +74,7 @@ export const BUILTIN_PROVIDERS: readonly ProviderDefinition[] = [
     envKeys: ["OPENAI_API_KEY"],
     modelEnvKeys: ["OPENAI_MODEL"],
     defaultModel: "gpt-5.6",
+    suggestedModels: ["gpt-5.6", "gpt-5.4", "gpt-5.4-mini", "gpt-4.1", "o3"],
     baseUrlEnvKeys: [],
     requiresModel: false,
     requiresBaseURL: false,
@@ -79,6 +86,7 @@ export const BUILTIN_PROVIDERS: readonly ProviderDefinition[] = [
     envKeys: ["DEEPSEEK_API_KEY"],
     modelEnvKeys: ["DEEPSEEK_MODEL"],
     defaultModel: "deepseek-flash",
+    suggestedModels: ["deepseek-flash", "deepseek-chat", "deepseek-reasoner"],
     baseUrlEnvKeys: [],
     requiresModel: false,
     requiresBaseURL: false,
@@ -113,23 +121,27 @@ export const BUILTIN_PROVIDERS: readonly ProviderDefinition[] = [
     envKeys: ["OPENROUTER_API_KEY"],
     modelEnvKeys: ["OPENROUTER_MODEL"],
     defaultBaseURL: "https://openrouter.ai/api/v1",
+    suggestedModels: ["anthropic/claude-sonnet-4", "openai/gpt-5.4", "deepseek/deepseek-chat", "google/gemini-2.5-pro"],
   }),
   compatibleProvider({
     id: "groq",
     envKeys: ["GROQ_API_KEY"],
     modelEnvKeys: ["GROQ_MODEL"],
     defaultBaseURL: "https://api.groq.com/openai/v1",
+    suggestedModels: ["llama-3.3-70b-versatile", "openai/gpt-oss-120b", "qwen/qwen3-32b"],
   }),
   compatibleProvider({
     id: "xai",
     envKeys: ["XAI_API_KEY"],
     modelEnvKeys: ["XAI_MODEL"],
     defaultBaseURL: "https://api.x.ai/v1",
+    suggestedModels: ["grok-4", "grok-3", "grok-3-mini"],
   }),
   compatibleProvider({
     id: "moonshot",
     envKeys: ["MOONSHOT_API_KEY"],
     modelEnvKeys: ["MOONSHOT_MODEL"],
     defaultBaseURL: "https://api.moonshot.cn/v1",
+    suggestedModels: ["kimi-k2.5", "kimi-k2-thinking", "moonshot-v1-128k"],
   }),
 ];
