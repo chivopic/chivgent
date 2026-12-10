@@ -112,6 +112,30 @@ function installIpc(): void {
     if (choice.canceled || choice.filePaths[0] === undefined) return failure("cancelled", "未选择项目目录。");
     return callHost({ type: "select-project", requestId: `project-${randomUUID()}`, path: choice.filePaths[0] });
   });
+  ipcMain.handle(IPC.createSession, async (event, payload: unknown) => {
+    assertSender(event.sender);
+    const request = validateMainToHost({ ...(typeof payload === "object" && payload !== null ? payload : {}), type: "create-session" });
+    if (typeof request === "string" || request.type !== "create-session") return failure("bad_request", typeof request === "string" ? request : "Invalid create-session.");
+    return callHost(request);
+  });
+  ipcMain.handle(IPC.switchSession, async (event, payload: unknown) => {
+    assertSender(event.sender);
+    const request = validateMainToHost({ ...(typeof payload === "object" && payload !== null ? payload : {}), type: "switch-session" });
+    if (typeof request === "string" || request.type !== "switch-session") return failure("bad_request", typeof request === "string" ? request : "Invalid switch-session.");
+    return callHost(request);
+  });
+  ipcMain.handle(IPC.renameSession, async (event, payload: unknown) => {
+    assertSender(event.sender);
+    const request = validateMainToHost({ ...(typeof payload === "object" && payload !== null ? payload : {}), type: "rename-session" });
+    if (typeof request === "string" || request.type !== "rename-session") return failure("bad_request", typeof request === "string" ? request : "Invalid rename-session.");
+    return callHost(request);
+  });
+  ipcMain.handle(IPC.archiveSession, async (event, payload: unknown) => {
+    assertSender(event.sender);
+    const request = validateMainToHost({ ...(typeof payload === "object" && payload !== null ? payload : {}), type: "archive-session" });
+    if (typeof request === "string" || request.type !== "archive-session") return failure("bad_request", typeof request === "string" ? request : "Invalid archive-session.");
+    return callHost(request);
+  });
   ipcMain.handle(IPC.connectDeepSeek, async (event, apiKey: unknown) => {
     assertSender(event.sender);
     const request = validateMainToHost({ type: "connect-deepseek", requestId: `connect-${randomUUID()}`, apiKey });
