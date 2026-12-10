@@ -118,6 +118,11 @@ export function createLiveRegion(options: LiveRegionOptions): LiveRegion {
       timer = undefined;
     }
   };
+  const writeFormatted = (target: OutputStream, formatted: readonly string[]): void => {
+    if (formatted.length > 0) {
+      target.write(`${formatted.join("\n")}\n`);
+    }
+  };
 
   return {
     listener: (event: AgentEvent): void => {
@@ -139,8 +144,11 @@ export function createLiveRegion(options: LiveRegionOptions): LiveRegion {
           painter.clear({ keepCursorHidden: true });
           const lines = completedChunk.split("\n");
           for (const line of lines) {
-            const formatted = options.markdown ? formatter.formatLine(line) : line;
-            options.answerStream.write(`${formatted}\n`);
+            if (options.markdown) {
+              writeFormatted(options.answerStream, formatter.pushLine(line));
+            } else {
+              options.answerStream.write(`${line}\n`);
+            }
           }
           streamedInThisTurn = true;
         }
@@ -152,9 +160,15 @@ export function createLiveRegion(options: LiveRegionOptions): LiveRegion {
         painter.clear({ keepCursorHidden: true });
         if (options.answerStream !== undefined && streamedInThisTurn) {
           if (pendingStreamBuffer.length > 0) {
-            const formatted = options.markdown ? formatter.formatLine(pendingStreamBuffer) : pendingStreamBuffer;
-            options.answerStream.write(`${formatted}\n`);
+            if (options.markdown) {
+              writeFormatted(options.answerStream, formatter.pushLine(pendingStreamBuffer));
+            } else {
+              options.answerStream.write(`${pendingStreamBuffer}\n`);
+            }
             pendingStreamBuffer = "";
+          }
+          if (options.markdown) {
+            writeFormatted(options.answerStream, formatter.flush());
           }
         }
         const lines = transcriptLines(options.answerStream === undefined ? event : {
@@ -185,11 +199,21 @@ export function createLiveRegion(options: LiveRegionOptions): LiveRegion {
         stopClock();
         painter.clear();
         // Cancellation can end a streamed turn before turn_end arrives.
-        if (streamedInThisTurn && pendingStreamBuffer.length > 0) {
-          const partial = terminalText(pendingStreamBuffer);
-          (options.answerStream ?? options.stream).write(`${options.markdown ? formatter.formatLine(partial) : partial}\n`);
-          pendingStreamBuffer = "";
-        } else if (!streamedInThisTurn && previous.run?.text) {
+        if (streamedInThisTurn) {
+          const target = options.answerStream ?? options.stream;
+          if (pendingStreamBuffer.length > 0) {
+            const partial = terminalText(pendingStreamBuffer);
+            if (options.markdown) {
+              writeFormatted(target, formatter.pushLine(partial));
+            } else {
+              target.write(`${partial}\n`);
+            }
+            pendingStreamBuffer = "";
+          }
+          if (options.markdown) {
+            writeFormatted(target, formatter.flush());
+          }
+        } else if (previous.run?.text) {
           const partial = terminalText(previous.run.text);
           (options.answerStream ?? options.stream).write(`${options.markdown ? formatTerminalMarkdown(partial, options.width(), options.color === true) : partial}\n`);
         }
