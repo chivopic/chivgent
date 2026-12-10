@@ -8,12 +8,13 @@
 
 export const DESKTOP_PROTOCOL_VERSION = 1 as const;
 
-export const HOST_CAPABILITIES = ["project-select", "start", "interrupt", "workspace-review"] as const;
+export const HOST_CAPABILITIES = ["project-select", "sessions", "start", "interrupt", "workspace-review"] as const;
 
 const REQUEST_ID = /^[A-Za-z0-9_-]{1,80}$/;
 export const MAX_PROMPT_LENGTH = 32_000;
 export const MAX_MODEL_LENGTH = 160;
 export const MAX_API_KEY_LENGTH = 512;
+export const MAX_SESSION_TITLE_LENGTH = 80;
 const MAX_ACCEPTED_REQUESTS = 100;
 const MAX_RETIRED_REQUESTS = 10_000;
 const REQUEST_REPLAY_WINDOW_MS = 10 * 60 * 1_000;
@@ -57,6 +58,32 @@ export interface SelectProjectRequest {
   readonly path: string;
 }
 
+export interface CreateSessionRequest {
+  readonly type: "create-session";
+  readonly requestId: string;
+  readonly title?: string;
+}
+
+export interface SwitchSessionRequest {
+  readonly type: "switch-session";
+  readonly requestId: string;
+  readonly sessionId: string;
+}
+
+export interface RenameSessionRequest {
+  readonly type: "rename-session";
+  readonly requestId: string;
+  readonly sessionId: string;
+  readonly title: string;
+}
+
+export interface ArchiveSessionRequest {
+  readonly type: "archive-session";
+  readonly requestId: string;
+  readonly sessionId: string;
+  readonly archived: boolean;
+}
+
 export interface SaveProviderProfileRequest {
   readonly type: "save-provider-profile";
   readonly requestId: string;
@@ -92,6 +119,10 @@ export interface ShutdownRequest {
 export type MainToHost =
   | InitializeRequest
   | SelectProjectRequest
+  | CreateSessionRequest
+  | SwitchSessionRequest
+  | RenameSessionRequest
+  | ArchiveSessionRequest
   | SaveProviderProfileRequest
   | ConnectDeepSeekRequest
   | StartRequest
@@ -99,6 +130,15 @@ export type MainToHost =
   | ApprovalRespondRequest
   | WorkspaceReviewRequest
   | ShutdownRequest;
+
+export interface SessionSummary {
+  readonly sessionId: string;
+  readonly projectPath: string;
+  readonly title: string;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly archived: boolean;
+}
 
 export interface InitializedMessage {
   readonly type: "initialized";
@@ -111,8 +151,18 @@ export interface InitializedMessage {
   readonly providerProfiles?: readonly { readonly provider: string; readonly model: string; readonly baseURL?: string; readonly configured: true }[];
   readonly providerConfigNotice?: string;
   readonly readyProviders?: readonly string[];
+  readonly sessions?: readonly SessionSummary[];
   readonly snapshot?: SessionSnapshot;
   readonly historyNotice?: string;
+}
+
+export interface SessionsUpdatedMessage {
+  readonly type: "sessions-updated";
+  readonly requestId: string;
+  readonly projectPath: string;
+  readonly activeSessionId: string;
+  readonly sessions: readonly SessionSummary[];
+  readonly snapshot?: SessionSnapshot;
 }
 
 export interface SessionSnapshot {
@@ -213,6 +263,7 @@ export interface DesktopEventMessage {
 export type HostToMain =
   | InitializedMessage
   | ProjectSelectedMessage
+  | SessionsUpdatedMessage
   | ProviderProfileSavedMessage
   | WorkspaceReviewMessage
   | RuntimeConfigMessage
@@ -295,6 +346,33 @@ export function validateMainToHost(value: unknown): MainToHost | string {
         return "path must be a non-empty directory path.";
       }
       return { type: "select-project", requestId: record.requestId, path: record.path };
+    case "create-session": {
+      if (record.title !== undefined) {
+        if (typeof record.title !== "string" || record.title.trim().length === 0 || record.title.trim().length > MAX_SESSION_TITLE_LENGTH) {
+          return `title must be 1-${MAX_SESSION_TITLE_LENGTH} non-empty characters.`;
+        }
+        return { type: "create-session", requestId: record.requestId, title: record.title.trim() };
+      }
+      return { type: "create-session", requestId: record.requestId };
+    }
+    case "switch-session":
+      if (!isRequestId(record.sessionId)) {
+        return "sessionId must be 1-80 characters of letters, digits, _ or -.";
+      }
+      return { type: "switch-session", requestId: record.requestId, sessionId: record.sessionId };
+    case "rename-session":
+      if (!isRequestId(record.sessionId)) {
+        return "sessionId must be 1-80 characters of letters, digits, _ or -.";
+      }
+      if (typeof record.title !== "string" || record.title.trim().length === 0 || record.title.trim().length > MAX_SESSION_TITLE_LENGTH) {
+        return `title must be 1-${MAX_SESSION_TITLE_LENGTH} non-empty characters.`;
+      }
+      return { type: "rename-session", requestId: record.requestId, sessionId: record.sessionId, title: record.title.trim() };
+    case "archive-session":
+      if (!isRequestId(record.sessionId) || typeof record.archived !== "boolean") {
+        return "sessionId and archived boolean are required.";
+      }
+      return { type: "archive-session", requestId: record.requestId, sessionId: record.sessionId, archived: record.archived };
     case "connect-deepseek": {
       const apiKey = typeof record.apiKey === "string" && record.apiKey.length <= MAX_API_KEY_LENGTH ? record.apiKey.trim() : "";
       if (!/^[\x21-\x7e]+$/.test(apiKey)) return "请输入有效的 DeepSeek API Key。";
@@ -375,10 +453,21 @@ export function isHostToMain(value: unknown): value is HostToMain {
         (record.providerProfiles === undefined || (Array.isArray(record.providerProfiles) && record.providerProfiles.every((profile) => typeof profile === "object" && profile !== null && typeof profile.provider === "string" && typeof profile.model === "string" && profile.configured === true && !("apiKey" in profile) && !("encryptedApiKey" in profile)))) &&
         (record.providerConfigNotice === undefined || typeof record.providerConfigNotice === "string") &&
         (record.historyNotice === undefined || typeof record.historyNotice === "string") &&
+        (record.sessions === undefined || (Array.isArray(record.sessions) && record.sessions.every(isSessionSummary))) &&
         (record.snapshot === undefined || isSessionSnapshot(record.snapshot))
       );
     case "project-selected":
       return isRequestId(record.requestId) && typeof record.path === "string" && record.path.length > 0;
+    case "sessions-updated":
+      return (
+        isRequestId(record.requestId) &&
+        typeof record.projectPath === "string" &&
+        record.projectPath.length > 0 &&
+        isRequestId(record.activeSessionId) &&
+        Array.isArray(record.sessions) &&
+        record.sessions.every(isSessionSummary) &&
+        (record.snapshot === undefined || isSessionSnapshot(record.snapshot))
+      );
     case "provider-profile-saved": {
       const profile = record.profile as Record<string, unknown> | null;
       return isRequestId(record.requestId) && typeof profile === "object" && profile !== null && typeof profile.provider === "string" && typeof profile.model === "string" && profile.configured === true && (profile.recovered === undefined || profile.recovered === true) && !("apiKey" in profile) && !("encryptedApiKey" in profile);
@@ -430,6 +519,24 @@ export function retiredRequestLimit(): number {
 
 export function requestReplayWindowMs(): number {
   return REQUEST_REPLAY_WINDOW_MS;
+}
+
+function isSessionSummary(value: unknown): value is SessionSummary {
+  if (typeof value !== "object" || value === null) return false;
+  const item = value as Record<string, unknown>;
+  return (
+    isRequestId(item.sessionId) &&
+    typeof item.projectPath === "string" &&
+    item.projectPath.length > 0 &&
+    typeof item.title === "string" &&
+    item.title.length > 0 &&
+    item.title.length <= MAX_SESSION_TITLE_LENGTH &&
+    typeof item.createdAt === "number" &&
+    Number.isSafeInteger(item.createdAt) &&
+    typeof item.updatedAt === "number" &&
+    Number.isSafeInteger(item.updatedAt) &&
+    typeof item.archived === "boolean"
+  );
 }
 
 function isSessionSnapshot(value: unknown): value is SessionSnapshot {

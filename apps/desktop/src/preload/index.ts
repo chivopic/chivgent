@@ -5,6 +5,10 @@ import { isHostToMain, type HostStatus, type IpcResult, type ApprovalRespondRequ
 export interface DesktopApi {
   initialize(): Promise<IpcResult<unknown>>;
   selectProject(): Promise<IpcResult<unknown>>;
+  createSession(payload: { requestId: string; title?: string }): Promise<IpcResult<unknown>>;
+  switchSession(payload: { requestId: string; sessionId: string }): Promise<IpcResult<unknown>>;
+  renameSession(payload: { requestId: string; sessionId: string; title: string }): Promise<IpcResult<unknown>>;
+  archiveSession(payload: { requestId: string; sessionId: string; archived: boolean }): Promise<IpcResult<unknown>>;
   connectDeepSeek(apiKey: string): Promise<IpcResult<unknown>>;
   saveProviderProfile(payload: { requestId: string; provider: string; model: string; apiKey?: string; baseURL?: string }): Promise<IpcResult<unknown>>;
   start(payload: { requestId: string; prompt: string; provider?: string; model?: string; permissionMode?: "read-only" | "ask-first" | "workspace" }): Promise<IpcResult<unknown>>;
@@ -19,6 +23,10 @@ export interface DesktopApi {
 const api: DesktopApi = {
   initialize: () => ipcRenderer.invoke(IPC.initialize),
   selectProject: () => ipcRenderer.invoke(IPC.selectProject),
+  createSession: (payload) => ipcRenderer.invoke(IPC.createSession, payload),
+  switchSession: (payload) => ipcRenderer.invoke(IPC.switchSession, payload),
+  renameSession: (payload) => ipcRenderer.invoke(IPC.renameSession, payload),
+  archiveSession: (payload) => ipcRenderer.invoke(IPC.archiveSession, payload),
   connectDeepSeek: (apiKey) => ipcRenderer.invoke(IPC.connectDeepSeek, apiKey),
   saveProviderProfile: (payload) => ipcRenderer.invoke(IPC.saveProviderProfile, payload),
   start: (payload) => ipcRenderer.invoke(IPC.start, payload),
