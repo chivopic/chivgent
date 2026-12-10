@@ -1,5 +1,6 @@
 import type { AgentOptions } from "./agent.js";
-import { resolveEffectiveMaxTurns, type CliOptions } from "./cli-options.js";
+import type { CliOptions } from "./cli-options.js";
+import { resolveEffectiveMaxTurns } from "./turn-limits.js";
 import { ContextManager } from "./context/context-manager.js";
 import { Compactor } from "./context/compaction.js";
 import { ScopedProjectInstructions } from "./context/project-instructions.js";

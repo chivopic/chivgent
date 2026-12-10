@@ -1,4 +1,5 @@
-import { DEFAULT_MAX_TURNS, type CliOptions } from "../cli-options.js";
+import type { CliOptions } from "../cli-options.js";
+import { DEFAULT_MAX_TURNS } from "../turn-limits.js";
 import { DEFAULT_CONTEXT_WINDOW, type AppliedCompaction } from "../context/context-manager.js";
 import { createLocalSession } from "../cli-runtime.js";
 import { CredentialResolver } from "../auth/credentials.js";

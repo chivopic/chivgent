@@ -14,19 +14,19 @@ import { DEFAULT_CONTEXT_WINDOW } from "./context/context-manager.js";
 import type { ShellBackend } from "./shell/factory.js";
 import { parsePermissionMode, type PermissionMode } from "./permissions.js";
 import { parseBackendURL } from "./websearch/backend.js";
+import {
+  DEFAULT_MAX_TURNS,
+  DEFAULT_WRITE_MAX_TURNS,
+  MAX_MAX_TURNS,
+  resolveEffectiveMaxTurns,
+} from "./turn-limits.js";
+
+export { DEFAULT_MAX_TURNS, DEFAULT_WRITE_MAX_TURNS, resolveEffectiveMaxTurns };
 
 /** A Provider id known to the registry. */
 export type Provider = string;
 
-export const DEFAULT_MAX_TURNS = 20;
-/**
- * Interactive, write, shell, and permission-mode sessions chain discovery,
- * edits, and verification across more steps than a read-only question, so
- * they use a higher default budget unless --max-turns says otherwise.
- */
-export const DEFAULT_WRITE_MAX_TURNS = 40;
 const MIN_CONTEXT_WINDOW = 1_000;
-const MAX_MAX_TURNS = 200;
 
 /**
  * Provider-specific variables are declared by each Provider definition rather
@@ -430,21 +430,6 @@ function parseContextWindow(value: string): number {
     );
   }
   return parsed;
-}
-
-/** Resolves the turn limit once process-local permission policies are known. */
-export function resolveEffectiveMaxTurns(
-  options: Pick<CliOptions, "maxTurns" | "explicitMaxTurns" | "allowWrites" | "allowShell" | "permissionMode">,
-  effectivePermissionMode?: PermissionMode,
-): number {
-  if (options.explicitMaxTurns === true) return options.maxTurns;
-  if (
-    options.maxTurns === DEFAULT_MAX_TURNS &&
-    (options.allowWrites || options.allowShell || options.permissionMode !== undefined || effectivePermissionMode !== undefined)
-  ) {
-    return DEFAULT_WRITE_MAX_TURNS;
-  }
-  return options.maxTurns;
 }
 
 function parseMaxTurns(value: string): number {
