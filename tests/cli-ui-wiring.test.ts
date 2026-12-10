@@ -86,6 +86,21 @@ describe("CLI terminal UI wiring", () => {
     expect(await main(["--no-session", "--no-extensions"])).toBe(0);
 
     expect(harness.createLiveRegion).toHaveBeenCalledOnce();
+    const liveOptions = harness.createLiveRegion.mock.calls[0]?.[0] as {
+      hideCursor?: boolean;
+      footerIdentity?: () => string | undefined;
+      footerStatus?: () => string | undefined;
+    };
+    const replOptions = harness.runRepl.mock.calls[0]?.[0] as {
+      providers?: ProviderControl;
+      permissionPolicy?: PermissionPolicy;
+    };
+    expect(liveOptions.hideCursor).toBe(true);
+    expect(liveOptions.footerIdentity?.()).toBe(`${replOptions.providers?.provider} · ${replOptions.providers?.model}`);
+    expect(liveOptions.footerStatus?.()).toBe("Ask for me");
+    replOptions.permissionPolicy?.setMode("workspace");
+    expect(liveOptions.footerStatus?.()).toBe("Auto mode");
+    replOptions.permissionPolicy?.setMode("ask-first");
     expect(harness.runRepl).toHaveBeenCalledOnce();
     expect(harness.runRepl.mock.calls[0]?.[0]).toMatchObject({
       tui: true,

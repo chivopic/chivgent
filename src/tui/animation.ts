@@ -88,6 +88,12 @@ export function styleLiveLine(
   switch (line.kind) {
     case "text":
       return line.plain;
+    case "spacer":
+      return "";
+    case "border":
+      return line.plain.length === 0 ? "" : `${DIM}${line.plain}${RESET}`;
+    case "footer":
+      return `${line.identity}${line.gap}${line.status.length > 0 ? `${DIM}${line.status}${RESET}` : ""}`;
     case "overflow":
       return line.plain.length === 0 ? "" : `${DIM}${line.plain}${RESET}`;
     case "plan":
@@ -95,6 +101,7 @@ export function styleLiveLine(
     case "tool":
       return `${line.indent}${CYAN}${line.spinner}${RESET}${line.separator}${line.head}${line.tail.length > 0 ? `${DIM}${line.tail}${RESET}` : ""}`;
     case "status": {
+      const leftBorder = line.leftBorder === undefined ? "" : `${DIM}${line.leftBorder}${RESET}`;
       const spinner = line.spinner === undefined ? "" : `${CYAN}${line.spinner}${RESET}${line.gap ?? ""}`;
       const label = line.label === undefined
         ? ""
@@ -102,7 +109,10 @@ export function styleLiveLine(
           ? shimmerText(line.label, elapsedMs)
           : `${BOLD_CYAN}${line.label}${RESET}`;
       const rest = line.rest.length > 0 ? `${DIM}${line.rest}${RESET}` : "";
-      return `${spinner}${label}${rest}`;
+      const rightGap = line.rightGap ?? "";
+      const shortcut = line.shortcut === undefined ? "" : `${DIM}${line.shortcut}${RESET}`;
+      const rightBorder = line.rightBorder === undefined ? "" : `${DIM}${line.rightBorder}${RESET}`;
+      return `${leftBorder}${spinner}${label}${rest}${rightGap}${shortcut}${rightBorder}`;
     }
   }
 }

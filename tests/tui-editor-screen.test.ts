@@ -93,7 +93,12 @@ describe("interactive TUI editor", () => {
       await vi.waitFor(() => expect(screen.bytes()).toContain("/help for shortcuts"));
       screen.input.write("hello world\r");
       await vi.waitFor(() => expect(prompts).toEqual(["hello world"]));
-      await vi.waitFor(() => expect(screen.visible().join("\n")).toContain("› hello world"));
+      await vi.waitFor(() => {
+        const rendered = screen.visible().join("\n");
+        expect(rendered).toContain("╭───────────────╮");
+        expect(rendered).toContain("│ › hello world │");
+        expect(rendered).toContain("╰───────────────╯");
+      });
       screen.input.write("\u0004");
       expect(await run).toBe(0);
     } finally { screen.input.end(); await run; screen.dispose(); }
