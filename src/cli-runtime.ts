@@ -111,6 +111,7 @@ export function createLocalSession(config: LocalSessionConfig): AgentSession {
       modelSelectionPrompt(config.modelSelection?.() ?? options),
     ].join("\n"),
     maxTurns: options.maxTurns,
+    finalizeOnMaxTurns: true,
     llm,
     tools: [
       new ListFilesTool(),

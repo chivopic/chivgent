@@ -165,11 +165,13 @@ function statusLine(
   const failed = run.failedTools ?? 0;
   const failureNote = failed > 0 ? `${failed} failed` : undefined;
 
+  const turnLabel = run.turn > run.maxTurns ? "summarizing" : `turn ${run.turn}/${run.maxTurns}`;
+  const compactTurnLabel = run.turn > run.maxTurns ? "wrap-up" : `${run.turn}/${run.maxTurns}`;
   const fullTailCandidates: readonly (readonly string[])[] = [
-    [`turn ${run.turn}/${run.maxTurns}`, ...(failureNote === undefined ? [] : [failureNote]), duration, ...(tokens === undefined ? [] : [tokens]), "ctrl+c to stop"],
-    [`turn ${run.turn}/${run.maxTurns}`, duration, ...(tokens === undefined ? [] : [tokens]), "ctrl+c to stop"],
-    [`turn ${run.turn}/${run.maxTurns}`, duration, "ctrl+c to stop"],
-    [`${run.turn}/${run.maxTurns}`, duration, "^C stop"],
+    [turnLabel, ...(failureNote === undefined ? [] : [failureNote]), duration, ...(tokens === undefined ? [] : [tokens]), "ctrl+c to stop"],
+    [turnLabel, duration, ...(tokens === undefined ? [] : [tokens]), "ctrl+c to stop"],
+    [turnLabel, duration, "ctrl+c to stop"],
+    [compactTurnLabel, duration, "^C stop"],
     [duration, "^C stop"],
   ];
 

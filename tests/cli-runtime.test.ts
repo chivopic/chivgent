@@ -413,4 +413,30 @@ describe("local CLI session setup", () => {
       { role: "user", content: "new user" },
     ]);
   });
+
+  it("wraps up local sessions on maxTurns with a summary and stays replayable on follow-up", async () => {
+    const llm = new FakeLLMClient([
+      assistant("", [{ id: "list-1", name: "list_files", arguments: { path: "." } }]),
+      assistant("Checked the workspace root; next I can inspect src/."),
+      assistant("Continued inspecting src/ and finished."),
+    ]);
+    const session = createLocalSession({
+      options: parseCliArgs(["--max-turns", "1"], {}),
+      cwd: process.cwd(),
+      llm,
+      restored: { resumed: false },
+    });
+
+    const first = await session.prompt("Inspect the repo");
+    expect(first.status).toBe("max_turns");
+    if (first.status !== "max_turns") throw new Error("Expected max_turns");
+    expect(first.turnCount).toBe(1);
+    expect(first.finalMessage?.content).toBe("Checked the workspace root; next I can inspect src/.");
+    expect(llm.requests[1]?.tools).toEqual([]);
+
+    const second = await session.prompt("Continue");
+    expect(second.status).toBe("completed");
+    if (second.status !== "completed") throw new Error("Expected completed");
+    expect(second.finalMessage.content).toBe("Continued inspecting src/ and finished.");
+  });
 });

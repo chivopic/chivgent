@@ -168,6 +168,17 @@ or a TUI are others.
 `LLMClient.stream` is optional. When a Provider does not implement it, the Agent
 falls back to `complete` and the same events are emitted without deltas.
 
+When `finalizeOnMaxTurns` is enabled (used by local CLI, TUI, served, and
+Desktop sessions via `src/cli-runtime.ts`), a run whose final allowed turn
+still ends in tool calls performs one bounded tool-free synthesis request
+(`tools: []`, emitted on `turn = maxTurns + 1`) before ending with
+`status: "max_turns"` and `turnCount = maxTurns`. Any stray tool calls in that
+wrap-up response are discarded so the transcript stays replayable; non-abort
+wrap-up errors fall back cleanly to `max_turns` without losing completed turns,
+while cancellation returns `aborted`. Non-interactive CLI exit code `2` and
+eval runs (`finalizeOnMaxTurns` off by default in `src/evals/runner.ts`) keep
+their existing `max_turns` contract.
+
 ### OpenAI-compatible Providers
 
 Compatible Providers reuse the official `openai` npm package by changing

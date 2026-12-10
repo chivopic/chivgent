@@ -180,6 +180,16 @@ describe("view", () => {
     expect(staticView[0]).toMatch(/^  ↳ read_file/);
     expect(staticView[1]).toMatch(/^running tools/);
   });
+
+  it("labels the post-limit wrap-up turn as summarizing instead of overflowing maxTurns", () => {
+    const lines = view(state({ turn: 9, maxTurns: 8, status: "responding" }), {
+      width: 100,
+      now: NOW,
+    });
+
+    expect(lines[0]).toContain("summarizing");
+    expect(lines[0]).not.toContain("9/8");
+  });
 });
 
 describe("terminalWidth", () => {

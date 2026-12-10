@@ -128,8 +128,15 @@ export function createEventRenderer(
         clearProgress();
         endLine();
         if (event.status === "max_turns") {
+          const last = event.messages.at(-1);
+          const hasSummary =
+            last?.role === "assistant" &&
+            last.toolCalls.length === 0 &&
+            last.content.trim().length > 0;
           streams.stderr.write(
-            `Stopped after ${event.turnCount} turns without a final answer.\n`,
+            hasSummary
+              ? `Stopped after ${event.turnCount} turns (limit reached; summary above). Continue in a follow-up prompt or raise --max-turns.\n`
+              : `Stopped after ${event.turnCount} turns without a final answer.\n`,
           );
         } else if (event.status === "aborted") {
           streams.stderr.write("Interrupted.\n");
