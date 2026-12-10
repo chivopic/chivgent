@@ -15,6 +15,8 @@ export const MAX_PROMPT_LENGTH = 32_000;
 export const MAX_MODEL_LENGTH = 160;
 export const MAX_API_KEY_LENGTH = 512;
 const MAX_ACCEPTED_REQUESTS = 100;
+const MAX_RETIRED_REQUESTS = 10_000;
+const REQUEST_REPLAY_WINDOW_MS = 10 * 60 * 1_000;
 
 export type HostPhase = "starting" | "ready" | "failed" | "exited";
 
@@ -420,6 +422,14 @@ function isWorkspaceReview(value: unknown): boolean {
 
 export function acceptedRequestLimit(): number {
   return MAX_ACCEPTED_REQUESTS;
+}
+
+export function retiredRequestLimit(): number {
+  return MAX_RETIRED_REQUESTS;
+}
+
+export function requestReplayWindowMs(): number {
+  return REQUEST_REPLAY_WINDOW_MS;
 }
 
 function isSessionSnapshot(value: unknown): value is SessionSnapshot {

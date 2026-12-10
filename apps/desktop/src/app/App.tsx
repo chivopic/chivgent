@@ -838,7 +838,7 @@ export function App(): JSX.Element {
 }
 
 function isDefinitiveStartRejection(code: string): boolean {
-  return ["bad_request", "busy", "history_write_failed", "project_required", "request_conflict", "request_log_full"].includes(code);
+  return ["bad_request", "busy", "history_write_failed", "project_required", "request_conflict", "request_expired", "request_log_full"].includes(code);
 }
 
 const ReviewDiff = memo(function ReviewDiffImpl({ title, value }: { title: string; value: string }): JSX.Element {

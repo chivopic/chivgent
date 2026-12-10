@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, Notification, shell } from "electron";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { stat } from "node:fs/promises";
@@ -16,6 +16,7 @@ import {
 import { createHostBridge, type HostBridge } from "./host-bridge.js";
 import { deepSeekCredentialCodec } from "./deepseek-credentials.js";
 import { routeApproval } from "./approval-routing.js";
+import { acquireSingleInstance, focusExistingWindow, selectBackgroundNotification } from "./app-lifecycle.js";
 import { RendererLifecycle } from "./renderer-lifecycle.js";
 
 let mainWindow: BrowserWindow | undefined;
@@ -240,72 +241,97 @@ function installMenu(): void {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
+function maybeNotifyBackground(message: HostToMain): void {
+  const notificationsEnabled = process.env["CHIVGENT_E2E_XVFB"] !== "1" && Notification.isSupported();
+  const windowFocused = mainWindow !== undefined && !mainWindow.isDestroyed() && mainWindow.isVisible() && mainWindow.isFocused();
+  const payload = selectBackgroundNotification(message, { windowFocused, notificationsEnabled });
+  if (payload === undefined) return;
+  const icon = windowIconPath();
+  const notification = new Notification({
+    title: payload.title,
+    body: payload.body,
+    ...(icon === undefined ? {} : { icon }),
+  });
+  notification.on("click", () => {
+    if (!app.isReady()) return;
+    mainWindow = focusExistingWindow(mainWindow, createWindow);
+  });
+  notification.show();
+}
+
+const hasSingleInstanceLock = acquireSingleInstance(app, () => {
+  if (!app.isReady()) return;
+  mainWindow = focusExistingWindow(mainWindow, createWindow);
+});
+
 app.setAboutPanelOptions({
   applicationName: "chivgent",
   applicationVersion: app.getVersion(),
   copyright: "chivgent Desktop",
 });
 
-app.whenReady().then(() => {
-  if (process.platform === "win32") {
-    app.setAppUserModelId("com.chivopic.chivgent.desktop");
-  }
-  if (!app.isPackaged && process.platform === "darwin") {
-    app.dock?.setIcon(join(app.getAppPath(), "resources", "icon.png"));
-  }
-  installMenu();
-  installIpc();
-  process.env["CHIVGENT_DESKTOP_HISTORY_DIR"] ??= join(app.getPath("userData"), "desktop-history-v1");
-  process.env["CHIVGENT_DESKTOP_CONFIG_DIR"] ??= join(app.getPath("userData"), "desktop-config-v1");
-  bridge.onEvent((message) => {
-    if (message.type === "approval") {
-      routeApproval(
-        message,
-        () => rendererLifecycle.isAlive() && mainWindow !== undefined && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed(),
-        (approval) => pendingApprovals.set(approval.approvalId, approval),
-        (approval) => {
-          void bridge.request({ type: "approval-respond", requestId: `renderer-unavailable-${randomUUID()}`, hostInstanceId: approval.hostInstanceId, sessionId: approval.sessionId, runId: approval.runId, approvalId: approval.approvalId, approved: false }).catch(() => {});
-        },
-        (approval) => sendToRenderer(IPC.event, approval),
-      );
+if (hasSingleInstanceLock) {
+  app.whenReady().then(() => {
+    if (process.platform === "win32") {
+      app.setAppUserModelId("com.chivopic.chivgent.desktop");
+    }
+    if (!app.isPackaged && process.platform === "darwin") {
+      app.dock?.setIcon(join(app.getAppPath(), "resources", "icon.png"));
+    }
+    installMenu();
+    installIpc();
+    process.env["CHIVGENT_DESKTOP_HISTORY_DIR"] ??= join(app.getPath("userData"), "desktop-history-v1");
+    process.env["CHIVGENT_DESKTOP_CONFIG_DIR"] ??= join(app.getPath("userData"), "desktop-config-v1");
+    bridge.onEvent((message) => {
+      if (message.type === "approval") {
+        routeApproval(
+          message,
+          () => rendererLifecycle.isAlive() && mainWindow !== undefined && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed(),
+          (approval) => pendingApprovals.set(approval.approvalId, approval),
+          (approval) => {
+            void bridge.request({ type: "approval-respond", requestId: `renderer-unavailable-${randomUUID()}`, hostInstanceId: approval.hostInstanceId, sessionId: approval.sessionId, runId: approval.runId, approvalId: approval.approvalId, approved: false }).catch(() => {});
+          },
+          (approval) => {
+            sendToRenderer(IPC.event, approval);
+            maybeNotifyBackground(approval);
+          },
+        );
+        return;
+      }
+      if (message.type === "interrupted" && message.accepted) {
+        for (const [approvalId, approval] of pendingApprovals) if (approval.runId === message.runId) pendingApprovals.delete(approvalId);
+      }
+      sendToRenderer(IPC.event, message);
+      maybeNotifyBackground(message);
+    });
+    bridge.onStatus((status: HostStatus) => {
+      sendToRenderer(IPC.hostStatus, status);
+    });
+    // Boot the Agent host in parallel with BrowserWindow creation to cut cold startup latency.
+    bridge.start();
+    mainWindow = createWindow();
+    app.on("activate", () => {
+      mainWindow = focusExistingWindow(mainWindow, createWindow);
+    });
+  });
+
+  app.on("window-all-closed", () => {
+    if (process.platform !== "darwin") {
+      app.quit();
+    }
+  });
+
+  app.on("before-quit", (event) => {
+    if (quitting) {
       return;
     }
-    if (message.type === "interrupted" && message.accepted) {
-      for (const [approvalId, approval] of pendingApprovals) if (approval.runId === message.runId) pendingApprovals.delete(approvalId);
-    }
-    sendToRenderer(IPC.event, message);
+    event.preventDefault();
+    quitting = true;
+    void bridge.shutdown().catch((error: unknown) => {
+      console.error("Agent host shutdown failed; continuing application exit after reporting the cleanup error.", error);
+    }).finally(() => {
+      app.quit();
+    });
   });
-  bridge.onStatus((status: HostStatus) => {
-    sendToRenderer(IPC.hostStatus, status);
-  });
-  // Boot the Agent host in parallel with BrowserWindow creation to cut cold startup latency.
-  bridge.start();
-  mainWindow = createWindow();
-  app.on("activate", () => {
-    if (mainWindow === undefined || mainWindow.isDestroyed()) {
-      mainWindow = createWindow();
-      return;
-    }
-    mainWindow.show();
-  });
-});
-
-app.on("window-all-closed", () => {
-  if (process.platform !== "darwin") {
-    app.quit();
-  }
-});
-
-app.on("before-quit", (event) => {
-  if (quitting) {
-    return;
-  }
-  event.preventDefault();
-  quitting = true;
-  void bridge.shutdown().catch((error: unknown) => {
-    console.error("Agent host shutdown failed; continuing application exit after reporting the cleanup error.", error);
-  }).finally(() => {
-    app.quit();
-  });
-});
+}
 
