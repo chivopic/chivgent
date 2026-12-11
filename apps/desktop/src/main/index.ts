@@ -148,6 +148,18 @@ function installIpc(): void {
     if (typeof request === "string" || request.type !== "save-provider-profile") return failure("bad_request", typeof request === "string" ? request : "Invalid Provider profile.");
     return callHost(request);
   });
+  ipcMain.handle(IPC.listModels, async (event, payload: unknown) => {
+    assertSender(event.sender);
+    const request = validateMainToHost({ ...(typeof payload === "object" && payload !== null ? payload : {}), type: "list-models" });
+    if (typeof request === "string") return failure("bad_request", request);
+    if (request.type !== "list-models") return failure("bad_request", "模型列表请求无效。");
+    const result = await callHost(request);
+    if (!result.ok) return result;
+    if (result.value.type !== "models-listed" || result.value.provider !== request.provider) {
+      return failure("bad_response", "模型列表响应无效。");
+    }
+    return result;
+  });
   ipcMain.handle(IPC.start, async (event, payload: unknown) => {
     assertSender(event.sender);
     const request = validateMainToHost({
@@ -216,7 +228,7 @@ async function callHost(message: Parameters<HostBridge["request"]>[0]): Promise<
   } catch (error: unknown) {
     return failure(
       "host_unavailable",
-      error instanceof Error ? error.message : "Agent host 没有回应。",
+      message.type !== "list-models" && error instanceof Error ? error.message : "Agent host 没有回应。",
     );
   }
 }
@@ -307,6 +319,7 @@ if (hasSingleInstanceLock) {
     process.env["CHIVGENT_DESKTOP_HISTORY_DIR"] ??= join(app.getPath("userData"), "desktop-history-v1");
     process.env["CHIVGENT_DESKTOP_CONFIG_DIR"] ??= join(app.getPath("userData"), "desktop-config-v1");
     bridge.onEvent((message) => {
+      if (message.type === "models-listed") return;
       if (message.type === "approval") {
         routeApproval(
           message,

@@ -38,6 +38,7 @@ import {
   type CreateSessionRequest,
   type HostToMain,
   type InitializedMessage,
+  type ListModelsRequest,
   type RenameSessionRequest,
   type SaveProviderProfileRequest,
   type StartRequest,
@@ -47,7 +48,9 @@ import {
 import { DesktopProviderConfig, type DesktopProviderProfile } from "./provider-config.js";
 import { readProviderAvailability, validateDeepSeekKey } from "./providers.js";
 import type { DeepSeekCredentialCodec } from "../protocol/credentials.js";
-import { resolveDesktopProvider } from "@chivgent/runtime/desktop-runtime.ts";
+import { DesktopProviderNotConfigured, resolveDesktopProvider, resolveDesktopProviderConnection } from "@chivgent/runtime/desktop-runtime.ts";
+import { modelListEndpoint } from "@chivgent/providers/model-list-contract.ts";
+import { fetchProviderModels, ProviderModelsError } from "@chivgent/providers/models.ts";
 
 export type AcceptedStartStatus = "running" | "completed" | "interrupted" | "unknown";
 
@@ -221,6 +224,9 @@ export class HostService {
       case "save-provider-profile":
         void this.saveProviderProfile(request);
         return;
+      case "list-models":
+        void this.listModels(request);
+        return;
       case "interrupt":
         this.interrupt(request.requestId, request.runId);
         return;
@@ -246,6 +252,32 @@ export class HostService {
       return;
     }
     this.sendInitialization(requestId, status);
+  }
+
+  private async listModels({ requestId, provider, apiKey, baseURL }: ListModelsRequest): Promise<void> {
+    try {
+      // A complete form can be tested even if its on-disk profile is unreadable.
+      const needsProfile = apiKey === undefined || (provider === "openai-compatible" && baseURL === undefined);
+      const profile = needsProfile ? await this.providerConfig?.readProvider(provider) : undefined;
+      const connection = await resolveDesktopProviderConnection({
+        provider, environment: this.providerEnvironment,
+        baseURL: apiKey === undefined ? profile?.baseURL : baseURL ?? profile?.baseURL,
+        desktopApiKey: profile?.apiKey,
+        importedDeepSeekKey: profile?.encrypted ? profile.apiKey : undefined,
+      }, apiKey);
+      if (apiKey === undefined && baseURL !== undefined && modelListEndpoint(baseURL) !== modelListEndpoint(connection.baseURL)) {
+        this.send({ type: "error", requestId, code: "endpoint_key_required", message: "请为新的 endpoint 输入 API key 后再获取模型。" });
+        return;
+      }
+      const models = await fetchProviderModels({ provider, apiKey: connection.credential.apiKey, baseURL: baseURL ?? connection.baseURL });
+      if (!this.closed) this.send({ type: "models-listed", requestId, provider, models });
+    } catch (error) {
+      if (this.closed) return;
+      const message = error instanceof ProviderModelsError || error instanceof DesktopProviderNotConfigured
+        ? error.message
+        : "无法读取 Provider 配置。请检查凭证或输入 API key 后重试。";
+      this.send({ type: "error", requestId, code: "models_unavailable", message });
+    }
   }
 
   private sendInitialization(requestId: string, status?: Awaited<ReturnType<typeof readProviderAvailability>>): void {

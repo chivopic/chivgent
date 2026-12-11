@@ -7,6 +7,7 @@ export const IPC = {
   archiveSession: "desktop:archive-session",
   connectDeepSeek: "desktop:connect-deepseek",
   saveProviderProfile: "desktop:save-provider-profile",
+  listModels: "desktop:list-models",
   start: "desktop:start",
   interrupt: "desktop:interrupt",
   approvalRespond: "desktop:approval-respond",

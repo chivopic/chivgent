@@ -281,5 +281,5 @@ export function createHostBridge(credentials?: DeepSeekCredentialCodec): HostBri
 }
 
 function isCredentialOperation(message: MainToHost): boolean {
-  return message.type === "connect-deepseek" || message.type === "initialize" || message.type === "save-provider-profile";
+  return message.type === "connect-deepseek" || message.type === "initialize" || message.type === "save-provider-profile" || message.type === "list-models";
 }
