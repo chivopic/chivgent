@@ -52,23 +52,23 @@ chivgent --continue                                              # resume last s
 | OpenAI-compatible | `openai-compatible` | `OPENAI_API_KEY` + `OPENAI_BASE_URL` | `OPENAI_MODEL` |
 | OpenRouter / Groq / xAI / Moonshot | `openrouter` \| `groq` \| `xai` \| `moonshot` | `<NAME>_API_KEY` | `<NAME>_MODEL` |
 
-`--model` overrides the model variable; keys resolve as `--api-key` → env var → `~/.chivgent/auth.json`. See [compatible providers](docs/architecture.md#openai-compatible-providers) and [subscription sign-in](docs/subscription-oauth.md).
+`--model` overrides the model variable; keys resolve as `--api-key` → env var → `~/.chivgent/auth.json`. Inside a session, `/login` and `/logout` manage API keys and subscriptions (with masked TUI input and credential source display), while `/model` opens a searchable provider/model picker (or `/model provider/model`). See [compatible providers](docs/architecture.md#openai-compatible-providers) and [subscription sign-in](docs/subscription-oauth.md).
 
 **Web search:** automatic with a signed-in official DeepSeek model (`--no-web-search` disables), or use SearXNG via `--web-search <url>` (`CHIVGENT_WEB_SEARCH_TOKEN`). See [Web search](docs/web-search.md).
 
 ## Sessions
 
-Interactive terminals default to the rich TUI (`Shift+Tab` cycles Plan → Auto mode → Ask for me; `--simple` for append-only). Sessions save under `~/.chivgent/sessions` (`--continue`, `/resume`, `/compact`, `/status`, `/help`). See [TUI](docs/tui.md) and [Context management](docs/architecture.md#context-management).
+Interactive terminals default to the rich TUI: wrapped Markdown and tables, a docked live status box while running, `Shift+Tab` mode cycling (Plan → Auto mode → Ask for me), argument-level slash completion (`/model`, `/login`, `/logout`, `/status`, `/diff`, `/resume`, `/compact`), and `--simple` for append-only output. Default turn budgets are 20 turns (40 in write or policy modes; `--max-turns` up to 200), with a tool-free wrap-up summary when a run hits its limit. Sessions save under `~/.chivgent/sessions` (`--continue`, `/resume`, `/compact`, `/status`, `/help`). See [TUI](docs/tui.md) and [Context management](docs/architecture.md#context-management).
 
 ## Desktop (in development)
 
-An Electron app (`npm run desktop:dev`) runs the same local agent with project chats, streaming output, and file modes (`read-only` default, `ask-first`, or `workspace`; no shell yet, API key required). See [Desktop behavior and limits](docs/desktop-architecture.md).
+An Electron app (`npm run desktop:dev`) runs the same local agent with per-project multi-session navigation (independent drafts and persistence), streaming Markdown and Git diff views, file modes (`read-only` default, `ask-first`, or `workspace`; no shell yet, API key required), single-instance locking, and background notifications. See [Desktop behavior and limits](docs/desktop-architecture.md).
 
 ![chivgent Desktop development preview](product-media/desktop/01-workspace.png)
 
 ## Docs & development
 
-- [Architecture](docs/architecture.md) · [Shell safety](docs/shell-sandbox.md) · [Web search](docs/web-search.md) · [Subscription sign-in](docs/subscription-oauth.md)
+- [Release 1.2.0](docs/release-1.2.0.md) · [Architecture](docs/architecture.md) · [Shell safety](docs/shell-sandbox.md) · [Web search](docs/web-search.md) · [Subscription sign-in](docs/subscription-oauth.md)
 - [TUI](docs/tui.md) · [Desktop](docs/desktop-architecture.md) · [Evals](docs/evals.md) · [Extensions & remote](docs/extensions-and-remote.md)
 
 ```bash
