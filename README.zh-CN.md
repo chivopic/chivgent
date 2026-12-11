@@ -15,6 +15,8 @@
 
 chivgent 是运行在当前目录里的本地 coding agent：读项目、改文件、在沙箱里跑命令、随时恢复会话，模型使用你自己的 API Key 或 ChatGPT/xAI 订阅。
 
+![chivgent 终端 TUI 预览](product-media/cli/01-terminal-tui.png)
+
 ## 快速开始
 
 需要 Node.js 22+。首次启动若未配置模型会自动打开供应商设置（也可提前导出环境变量，或输入 `/login`）。

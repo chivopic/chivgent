@@ -15,6 +15,8 @@ The same category as [Claude Code](https://code.claude.com) and [Codex](https://
 
 chivgent is a local coding agent for your current directory: read the project, edit files, run sandboxed commands, and resume sessions using your own API key or ChatGPT/xAI subscription.
 
+![chivgent terminal TUI](product-media/cli/01-terminal-tui.png)
+
 ## Getting started
 
 Requires Node.js 22+. First run opens provider setup if no model is configured (or export an API key / run `/login`).
