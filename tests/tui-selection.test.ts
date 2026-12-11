@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { parseCliArgs } from "../src/cli-options.js";
-import { terminalColorEnabled, useTui } from "../src/tui/selection.js";
+import { terminalColorEnabled, terminalTrueColorEnabled, useTui } from "../src/tui/selection.js";
 
 function select(argv: readonly string[] = [], overrides: Partial<Parameters<typeof useTui>[0]> = {}): boolean {
   const options = parseCliArgs(argv, {});
@@ -53,5 +53,16 @@ describe("CLI interface selection", () => {
     expect(terminalColorEnabled(true, { NO_COLOR: "1", TERM: "xterm-256color" })).toBe(false);
     expect(terminalColorEnabled(true, { TERM: "dumb" })).toBe(false);
     expect(terminalColorEnabled(true, { TERM: "xterm-256color" })).toBe(true);
+  });
+
+  it("detects TrueColor terminals and falls back cleanly on 256-color or NO_COLOR", () => {
+    expect(terminalTrueColorEnabled(true, { COLORTERM: "truecolor" })).toBe(true);
+    expect(terminalTrueColorEnabled(true, { COLORTERM: "24bit" })).toBe(true);
+    expect(terminalTrueColorEnabled(true, { WT_SESSION: "wt-guid" })).toBe(true);
+    expect(terminalTrueColorEnabled(true, { TERM_PROGRAM: "iTerm.app" })).toBe(true);
+    expect(terminalTrueColorEnabled(true, { TERM: "xterm-kitty" })).toBe(true);
+    expect(terminalTrueColorEnabled(true, { TERM: "xterm-256color", TERM_PROGRAM: "Apple_Terminal" })).toBe(false);
+    expect(terminalTrueColorEnabled(true, { NO_COLOR: "1", COLORTERM: "truecolor" })).toBe(false);
+    expect(terminalTrueColorEnabled(false, { COLORTERM: "truecolor" })).toBe(false);
   });
 });

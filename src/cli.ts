@@ -16,7 +16,7 @@ import { welcome } from "./tui/welcome.js";
 import { formatFooterIdentity, permissionModeLabel } from "./tui/chrome.js";
 import { fitLine, fitLineTail, terminalText, displayWidth } from "./tui/text.js";
 import { createLiveRegion, terminalWidth } from "./tui/live.js";
-import { terminalColorEnabled, useTui } from "./tui/selection.js";
+import { terminalColorEnabled, terminalTrueColorEnabled, useTui } from "./tui/selection.js";
 import { runRepl } from "./repl.js";
 import { AgentSession } from "./session.js";
 import { createLocalSession } from "./cli-runtime.js";
@@ -487,6 +487,7 @@ export async function main(argv: readonly string[]): Promise<number> {
               ? { setupIssue: "base-url" as const } : {}),
           width: terminalWidth(process.stderr),
           color: terminalColorEnabled(process.stderr.isTTY === true, process.env),
+          trueColor: terminalTrueColorEnabled(process.stderr.isTTY === true, process.env),
         }) : banner(selection, cwd, restored.resumed, offerProviderSetup ? undefined : signedOutMessage),
         ...(store === undefined ? {} : { sessionFile: store.location(session.id) }),
         ...(registry === undefined

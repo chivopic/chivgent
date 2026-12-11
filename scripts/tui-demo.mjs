@@ -4,6 +4,7 @@ import { AgentSession } from '../dist/session.js';
 import { LocalWorkspace } from '../dist/workspace.js';
 import { runRepl } from '../dist/repl.js';
 import { createLiveRegion, terminalWidth } from '../dist/tui/live.js';
+import { terminalColorEnabled, terminalTrueColorEnabled } from '../dist/tui/selection.js';
 import { welcome } from '../dist/tui/welcome.js';
 
 if (!process.stdin.isTTY || !process.stderr.isTTY) {
@@ -46,7 +47,8 @@ const session = new AgentSession({ cwd: process.cwd(), agent: {
     },
   }],
 } });
-const useColor = process.env.NO_COLOR === undefined && process.env.TERM !== 'dumb';
+const useColor = terminalColorEnabled(process.stderr.isTTY === true, process.env);
+const useTrueColor = terminalTrueColorEnabled(process.stderr.isTTY === true, process.env);
 const region = createLiveRegion({ stream: process.stderr, answerStream: process.stdout,
   width: () => terminalWidth(process.stderr), height: () => process.stderr.rows || 24,
   color: useColor, synchronizedOutput: true, hideCursor: true,
@@ -57,7 +59,8 @@ try {
   await runRepl({ session, input: process.stdin, output: process.stderr, stderr: process.stderr, tui: true,
     liveRegion: region, providerName: 'offline', modelName: 'stub',
     banner: welcome({ version: 'demo', provider: 'offline', model: 'stub', cwd: session.cwd,
-      resumed: false, signedOut: false, width: terminalWidth(process.stderr), color: useColor }),
+      resumed: false, signedOut: false, width: terminalWidth(process.stderr),
+      color: useColor, trueColor: useTrueColor }),
   });
 } finally {
   process.stderr.off('resize', region.resized);
