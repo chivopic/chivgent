@@ -1,3 +1,4 @@
+import { Consultations, type GuestTarget } from "./consult.js";
 import { TuiInput } from "./tui/input.js";
 import { EditorController } from "./tui/editor-input.js";
 import { formatFooterIdentity, formatUserPrompt, idlePermissionHint } from "./tui/chrome.js";
@@ -159,6 +160,8 @@ export interface ModelCatalogEntry {
 }
 
 export interface ProviderControl {
+  guestTarget?(id: string, model: string): Promise<GuestTarget | undefined>;
+  mainTarget?(): string | undefined;
   readonly provider: string;
   readonly model?: string;
   readonly authSummary?: string;
@@ -207,6 +210,7 @@ export const BUILT_IN_COMMANDS = [
   "compact",
   "permissions",
   "model",
+  "adopt",
   "login",
   "logout",
   "exit",
@@ -231,6 +235,7 @@ export const BUILT_IN_DESCRIPTIONS: Readonly<Record<string, string>> = {
   clear: "clear transcript in current session",
   compact: "summarise older history for the model",
   permissions: "inspect or change permission policy",
+  adopt: "send a selected external reference with a request",
   model: "choose or switch provider and model",
   login: "add, replace, or inspect API key / subscription",
   logout: "remove saved API key or sign out of subscription",
@@ -247,6 +252,8 @@ const HELP = `Commands:
   /rename TITLE  Set the current session title
   /diff [--staged|patch]  Review workspace Git changes (or latest patch)
   /clear     Start a new transcript in the same session
+  @PROVIDER/MODEL QUESTION  Ask once without sharing history or tools
+  /adopt R1 REQUEST  Send a reference to the main model after confirmation
   /model [PROVIDER/MODEL]  Choose or switch provider and model (aliases: /provider, /endpoint)
   /login [PROVIDER]        Manage API keys or subscription sign-in
   /logout [PROVIDER]       Remove saved API key or sign out of subscription
@@ -737,6 +744,7 @@ async function runSignIn(
  * its transcript and log; at an idle prompt it closes the REPL.
  */
 export async function runRepl(options: ReplOptions): Promise<number> {
+  const consultations = new Consultations();
   let activeSession = options.session;
   const write = (text: string): void => {
     options.stderr.write(text);
@@ -807,7 +815,8 @@ export async function runRepl(options: ReplOptions): Promise<number> {
     promptVisible = true;
     readline.prompt();
   };
-  readline.on("line", () => { promptVisible = false; });
+  let receivedLines = 0;
+  readline.on("line", () => { receivedLines++; promptVisible = false; });
   readline.on("close", () => {
     inputClosed = true;
     controller?.abort();
@@ -836,6 +845,42 @@ export async function runRepl(options: ReplOptions): Promise<number> {
     tuiInput?.acceptLine();
     const next = await lines.next();
     return next.done === true ? undefined : next.value;
+  };
+
+  const confirmConsultation = async (preview: string): Promise<boolean> => {
+    if (inputClosed || !(options.input as { isTTY?: boolean }).isTTY ||
+        !(options.stderr as { isTTY?: boolean }).isTTY) {
+      write("An interactive terminal is required for confirmation.\n");
+      return false;
+    }
+    const before = receivedLines;
+    tuiInput?.setApprovalMode("skip");
+    try {
+      write("\n" + terminalText(preview) + " [y/N]\n");
+      const answer = await readNextLine();
+      // A line already queued before the preview cannot grant consent.
+      return !inputClosed && receivedLines === before + 1 && answer?.trim().toLowerCase() === "y";
+    } finally {
+      tuiInput?.setApprovalMode();
+    }
+  };
+
+  const runConsultation = async <T>(call: (signal: AbortSignal) => Promise<T>): Promise<T> => {
+    controller = new AbortController();
+    tuiInput?.setBusy(true);
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(120_000)]);
+    try {
+      signal.throwIfAborted();
+      const result = await call(signal);
+      signal.throwIfAborted();
+      return result;
+    } catch (error) {
+      signal.throwIfAborted();
+      throw error;
+    } finally {
+      controller = undefined;
+      tuiInput?.setBusy(false);
+    }
   };
 
   const questionPresenter: QuestionPresenter = async (request, signal) => {
@@ -1436,7 +1481,7 @@ export async function runRepl(options: ReplOptions): Promise<number> {
     }
     showPrompt();
     for (;;) {
-      const line = tuiInput !== undefined
+      let line = tuiInput !== undefined
         ? await collectEditor()
         : await readNextLine();
       if (line === undefined) {
@@ -1449,6 +1494,25 @@ export async function runRepl(options: ReplOptions): Promise<number> {
       }
 
       const trimmed = line.trim();
+      if (consultations.matches(trimmed, options.providers)) {
+        try {
+          line = await consultations.handle(trimmed, options.providers, {
+            write, confirm: confirmConsultation, run: runConsultation,
+          });
+        } catch (error) {
+          // Provider errors can include credentials or the original request body.
+          if (error instanceof DOMException && error.name === "TimeoutError") write("Consultation timed out.\n");
+          else if (error instanceof DOMException && error.name === "AbortError") write("Consultation cancelled.\n");
+          else write("Consultation failed. Check /login and the target model.\n");
+          line = undefined;
+        }
+        if (inputClosed) break;
+        if (line === undefined) {
+          showPrompt();
+          continue;
+        }
+      }
+      if (/^\/clear(?:\s|$)/.test(trimmed)) consultations.reset();
       if (tuiInput !== undefined && trimmed === "/diff patch") {
         await inspectPatch();
         if (inputClosed) break;
@@ -1750,6 +1814,7 @@ export async function runRepl(options: ReplOptions): Promise<number> {
           if (next === undefined) throw new Error("Session creation is unavailable.");
           await activeSession.close();
           activeSession = next;
+          consultations.reset();
           write(`Started a new session${next.title ? ` · ${next.title}` : ""}. Previous session saved.\n`);
         } catch (error: unknown) { write(`Could not start a new session: ${error instanceof Error ? error.message : String(error)}\n`); }
         showPrompt();
@@ -1767,6 +1832,7 @@ export async function runRepl(options: ReplOptions): Promise<number> {
             if (next === undefined) throw new Error(`Unknown session in this workspace: ${id}`);
             await activeSession.close();
             activeSession = next;
+            consultations.reset();
             write(`Resumed saved session${next.title ? ` · ${next.title}` : ""}.\n`);
           }
         } catch (error: unknown) { write(`Could not resume session: ${error instanceof Error ? error.message : String(error)}\n`); }

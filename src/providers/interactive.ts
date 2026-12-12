@@ -1,3 +1,5 @@
+import type { GuestTarget } from "../consult.js";
+import { ContextManager } from "../context/context-manager.js";
 import type { CliOptions } from "../cli-options.js";
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
@@ -625,6 +627,37 @@ export class InteractiveProvider implements SignIn, ProviderControl {
     this.llm.set(client);
     await this.refreshAuthSummary();
     return { ok: true, message: `Selected ${id} / ${model}. Ready for your next prompt.\n` };
+  }
+
+  mainTarget(): string | undefined {
+    if (!this.model) return undefined;
+    const base = this.active.baseURL ?? this.registry.get(this.provider).defaultBaseURL;
+    if (!base) return undefined;
+    const origin = this.provider === "openai" && process.env.OPENAI_BASE_URL && this.authSummary !== "OAuth subscription"
+      ? new URL(process.env.OPENAI_BASE_URL).origin : new URL(base).origin;
+    return this.provider + "/" + this.model + " (" + origin + ")";
+  }
+
+  /** Resolve locally. OAuth refresh and inference wait for approval. Never mutate the active proxy. */
+  async guestTarget(id: string, model: string): Promise<GuestTarget | undefined> {
+    const definition = this.registry.get(id);
+    const baseURL = this.choices.get(id)?.baseURL ?? firstValue(this.environment, definition.baseUrlEnvKeys)
+      ?? definition.defaultBaseURL;
+    if (!baseURL || !isHttpEndpoint(baseURL)) return undefined;
+    const origin = new URL(baseURL).origin;
+    const budget = new ContextManager({ contextWindow: this.options.contextWindow }).budget;
+    const subscription = id === "openai" || id === "xai";
+    const credential = subscription && this.oauthModes.has(id)
+      ? undefined : await this.credentialResolver(id).resolve(definition);
+    if (credential) {
+      // The OpenAI SDK otherwise silently picks up the compatible provider's endpoint.
+      if (id === "openai" && process.env.OPENAI_BASE_URL && process.env.OPENAI_BASE_URL !== baseURL) return undefined;
+      const client = definition.createClient({ model, baseURL, apiKey: credential.apiKey });
+      return { origin, budget, client };
+    }
+    if (!subscription || baseURL !== definition.defaultBaseURL) return undefined;
+    if (!(await readOAuthCredentials(this.oauthFile)).some(entry => entry.provider === id)) return undefined;
+    return { origin, budget, client: new OAuthRefreshingLLMClient(id, model, this.oauthFile) };
   }
 
   private credentialResolver(id: string): CredentialResolver {
