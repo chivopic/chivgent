@@ -70,7 +70,7 @@ An Electron app (`npm run desktop:dev`) runs the same local agent with per-proje
 
 ## Docs & development
 
-- [Release 1.2.0](docs/release-1.2.0.md) · [Architecture](docs/architecture.md) · [Shell safety](docs/shell-sandbox.md) · [Web search](docs/web-search.md) · [Subscription sign-in](docs/subscription-oauth.md)
+- [Release 1.2.1](docs/release-1.2.1.md) · [Architecture](docs/architecture.md) · [Shell safety](docs/shell-sandbox.md) · [Web search](docs/web-search.md) · [Subscription sign-in](docs/subscription-oauth.md)
 - [TUI](docs/tui.md) · [Desktop](docs/desktop-architecture.md) · [Evals](docs/evals.md) · [Extensions & remote](docs/extensions-and-remote.md)
 
 ```bash

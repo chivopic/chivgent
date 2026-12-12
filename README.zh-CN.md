@@ -70,7 +70,7 @@ Electron 桌面应用（`npm run desktop:dev`）复用同一本地 Agent，提�
 
 ## 文档与开发
 
-- [1.2.0 发布说明](docs/release-1.2.0.md) · [架构](docs/architecture.md) · [Shell 安全](docs/shell-sandbox.md) · [网页搜索](docs/web-search.md) · [订阅登录](docs/subscription-oauth.md)
+- [1.2.1 发布说明](docs/release-1.2.1.md) · [架构](docs/architecture.md) · [Shell 安全](docs/shell-sandbox.md) · [网页搜索](docs/web-search.md) · [订阅登录](docs/subscription-oauth.md)
 - [TUI](docs/tui.md) · [桌面版](docs/desktop-architecture.md) · [Evals](docs/evals.md) · [扩展与远程会话](docs/extensions-and-remote.md)
 
 ```bash
