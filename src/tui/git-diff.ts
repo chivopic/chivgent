@@ -1,7 +1,7 @@
 import { terminalText } from "./text.js";
 import { readOnlyGit } from "../workspace/git-read.js";
 
-export type GitDiffMode = "working" | "staged";
+export type GitDiffMode = "working" | "staged" | "head";
 
 /**
  * Only a user-approved read-only Git diff. This never invokes a shell, hooks,
@@ -11,7 +11,7 @@ export async function readLiveGitDiff(workspace: string, mode: GitDiffMode): Pro
   const args = [
     "--no-pager", "diff", "--no-ext-diff", "--no-textconv", "--no-color",
     "--no-renames", "--ignore-submodules=all",
-    ...(mode === "staged" ? ["--cached"] : []), "--", ".",
+    ...(mode === "staged" ? ["--cached"] : mode === "head" ? ["HEAD"] : []), "--", ".",
   ];
   try {
     const stdout = await readOnlyGit(workspace, args, 256 * 1024);

@@ -26,6 +26,18 @@ afterEach(async () => {
 });
 
 describe("explicitly authorized read-only worktree git diff", () => {
+  it("reviews the net tracked snapshot against HEAD without untracked files", async () => {
+    const { dir, git } = await gitRepo();
+    await writeFile(path.join(dir, "staged.txt"), "included\n");
+    git("add", "staged.txt");
+    await writeFile(path.join(dir, "tracked.txt"), "edited\n");
+    await writeFile(path.join(dir, "private.txt"), "untracked\n");
+    const diff = await readLiveGitDiff(dir, "head");
+    expect(diff).toContain("+included");
+    expect(diff).toContain("+edited");
+    expect(diff).not.toContain("untracked");
+  });
+
   it("compares unstaged/staged files independently without touching the worktree", async () => {
     const {dir,git} = await gitRepo();
     await writeFile(path.join(dir, "tracked.txt"), "new\n");
