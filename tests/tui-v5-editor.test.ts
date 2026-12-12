@@ -229,7 +229,7 @@ describe("composer frame and footer layout", () => {
     const colored = editorFrame(new EditorDocument(), 60, 12, { color: true });
     expect(colored.lines.join("\n")).toContain("\u001b[2mAsk chivgent to do anything\u001b[0m");
     expect(colored.lines[0]).toContain("\u001b[2m╭");
-    expect(colored.lines.join("\n")).toContain("\u001b[1;36m›\u001b[0m");
+    expect(colored.lines.join("\n")).toContain("\u001b[1;38;5;173m›\u001b[0m");
     expect(colored.cursorColumn).toBe(frame.cursorColumn);
     expect(editorFrame(new EditorDocument(), 60, 12).lines.join("\n")).not.toContain("\u001b[");
   });
@@ -252,7 +252,7 @@ describe("composer frame and footer layout", () => {
       color: true,
       footerIdentity: "openai · gpt-test",
     }).lines.at(-1) ?? "";
-    expect(coloredFooter).toContain(`\u001b[2m${modeHint}\u001b[0m`);
+    expect(coloredFooter).toContain("\u001b[38;5;173mAsk for me\u001b[0m\u001b[2m · Shift+Tab Plan · /help\u001b[0m");
     expect(displayWidth(coloredFooter)).toBe(79);
   });
 
