@@ -56,6 +56,8 @@ chivgent --continue                                              # resume last s
 
 `--model` overrides the model variable; keys resolve as `--api-key` → env var → `~/.chivgent/auth.json`. Inside a session, `/login` and `/logout` manage API keys and subscriptions (with masked TUI input and credential source display), while `/model` opens a searchable provider/model picker (or `/model provider/model`). See [compatible providers](docs/architecture.md#openai-compatible-providers) and [subscription sign-in](docs/subscription-oauth.md).
 
+Ask another model once with `@provider/model QUESTION`. Use `/adopt R1 REQUEST` to bring a selected reply to the main model. [Temporary model requests](docs/tui.md#临时提问).
+
 **Web search:** automatic with a signed-in official DeepSeek model (`--no-web-search` disables), or use SearXNG via `--web-search <url>` (`CHIVGENT_WEB_SEARCH_TOKEN`). See [Web search](docs/web-search.md).
 
 ## Sessions

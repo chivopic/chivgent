@@ -33,6 +33,7 @@ describe("pruned TUI slash commands", () => {
       "compact",
       "permissions",
       "model",
+      "adopt",
       "login",
       "logout",
       "exit",

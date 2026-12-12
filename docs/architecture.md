@@ -27,6 +27,16 @@ AssistantMessage <- normalized result
 This prevents the Agent, tools, and CLI from depending on one vendor's message
 format.
 
+### Temporary model requests
+
+The local [REPL](../src/repl.ts) dispatches [consultations](../src/consult.ts)
+before a prompt reaches the Agent. [InteractiveProvider](../src/providers/interactive.ts)
+resolves a separate client without selecting it or updating the saved setup.
+OAuth refresh waits until consent. Each call sends one user message, static
+instructions and no tools or continuation. Tool requests are discarded. The
+session receives only an explicitly adopted reference and the accompanying
+request as a normal prompt. See the [terminal workflow](tui.md#临时提问与独立审查).
+
 ### Agent instructions
 
 `src/prompts.ts` defines the same baseline instructions for interactive runs and

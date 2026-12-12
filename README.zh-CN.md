@@ -56,6 +56,8 @@ chivgent --continue                                              # 恢复当前�
 
 `--model` 覆盖模型变量；Key 顺序：`--api-key` → 环境变量 → `~/.chivgent/auth.json`。会话内用 `/login`、`/logout` 管理 API Key 与订阅凭证（支持 TUI 掩码输入与凭证来源显示），用 `/model` 打开可搜索的跨供应商模型选择器（或 `/model provider/model`）。详见[兼容端点](docs/architecture.md#openai-compatible-providers)与[订阅登录](docs/subscription-oauth.md)。
 
+用 `@供应商/模型 问题` 临时提问。用 `/adopt R1 要求` 将选中的意见交给主模型。详见[临时提问](docs/tui.md#临时提问)。
+
 **网页搜索：** 已登录 DeepSeek 官方模型时自动启用（`--no-web-search` 关闭）；也可通过 `--web-search <url>`（`CHIVGENT_WEB_SEARCH_TOKEN`）接入 SearXNG。详见[网页搜索](docs/web-search.md)。
 
 ## 会话
