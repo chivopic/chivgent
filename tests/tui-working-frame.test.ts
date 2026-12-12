@@ -283,48 +283,39 @@ describe("framed live region in xterm", () => {
   });
 });
 
-describe("submitted user prompt box", () => {
-  it("frames short, CJK, and multiline prompts in a cyan-accented rounded box sized to content", () => {
+describe("submitted user prompt bar", () => {
+  it("formats short, CJK, and multiline prompts with a warm coral left accent bar", () => {
     const plain = formatUserPrompt("hi", 80, false);
-    expect(plain).toBe([
-      "╭──────╮",
-      "│ › hi │",
-      "╰──────╯",
-    ].join("\n"));
+    expect(plain).toBe("▎ › hi");
     expect(plain).not.toContain("\u001b[");
 
     const colored = formatUserPrompt("hi", 80, true);
     expect(stripVTControlCharacters(colored)).toBe(plain);
-    expect(colored).toContain("\u001b[36m╭──────╮\u001b[0m");
-    expect(colored).toContain("\u001b[1;36m›\u001b[0m ");
+    expect(colored).toContain("\u001b[38;5;173m▎\u001b[0m ");
+    expect(colored).toContain("\u001b[1;38;5;173m›\u001b[0m ");
     expect(colored).toContain("\u001b[1mhi\u001b[0m");
     expect(colored).not.toContain("\u001b[97m");
     expect(colored).not.toContain("\u001b[30m");
 
     const multi = formatUserPrompt("这个和codex比呢\n第二行👩‍💻", 80, false).split("\n");
-    expect(multi).toHaveLength(4);
-    expect(multi[0]).toMatch(/^╭─+╮$/);
-    expect(multi[1]).toBe("│ › 这个和codex比呢 │");
-    expect(multi[2]).toBe("│   第二行👩‍💻        │");
-    expect(multi[3]).toMatch(/^╰─+╯$/);
-    const expectedWidth = displayWidth(multi[0]!);
-    expect(multi.every((line) => displayWidth(line) === expectedWidth)).toBe(true);
+    expect(multi).toEqual([
+      "▎ › 这个和codex比呢",
+      "▎   第二行👩‍💻",
+    ]);
   });
 
   it("wraps long lines inside terminal width, strips escapes, and falls back on ultra-narrow screens", () => {
     const longText = "prefix \u001b[2J" + "中文测试".repeat(8);
-    const boxed = formatUserPrompt(longText, 24, true);
-    expect(boxed).not.toContain("\u001b[2J");
-    const lines = stripVTControlCharacters(boxed).split("\n");
-    expect(lines.length).toBeGreaterThan(3);
-    const width = displayWidth(lines[0]!);
-    expect(width).toBeLessThanOrEqual(23);
-    expect(lines.every((line) => displayWidth(line) === width)).toBe(true);
-    expect(lines[1]).toMatch(/^│ › /);
-    expect(lines[2]).toMatch(/^│   /);
+    const formatted = formatUserPrompt(longText, 24, true);
+    expect(formatted).not.toContain("\u001b[2J");
+    const lines = stripVTControlCharacters(formatted).split("\n");
+    expect(lines.length).toBeGreaterThan(2);
+    expect(lines.every((line) => displayWidth(line) <= 23)).toBe(true);
+    expect(lines[0]).toMatch(/^▎ › /);
+    expect(lines[1]).toMatch(/^▎   /);
 
     const narrow = formatUserPrompt("hi", 10, false);
     expect(narrow).toBe("› hi");
-    expect(narrow).not.toContain("╭");
+    expect(narrow).not.toContain("▎");
   });
 });

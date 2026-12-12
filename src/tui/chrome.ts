@@ -3,9 +3,9 @@ import { displayWidth, fitLine, terminalText } from "./text.js";
 
 const RESET = "\u001b[0m";
 const BOLD = "\u001b[1m";
-const CYAN = "\u001b[36m";
-const BOLD_CYAN = "\u001b[1;36m";
-const MIN_PROMPT_BOX_WIDTH = 10;
+const ACCENT = "\u001b[38;5;173m";
+const BOLD_ACCENT = "\u001b[1;38;5;173m";
+const MIN_PROMPT_BAR_WIDTH = 10;
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
 export interface FooterLayout {
@@ -117,16 +117,16 @@ function wrapGraphemes(value: string, maxWidth: number): readonly string[] {
 }
 
 /**
- * Formats a submitted user prompt for terminal scrollback inside a compact
- * cyan-accented rounded box sized to its content (bounded to terminal width).
- * Falls back to a styled inline `›` line on very narrow terminals.
+ * Formats a submitted user prompt for terminal scrollback with a warm coral
+ * left accent bar (`▎ › ...`), wrapped to terminal width. Falls back to a
+ * styled inline `›` line on very narrow terminals.
  */
 export function formatUserPrompt(text: string, width: number, color: boolean): string {
   const usableWidth = Math.max(1, Math.floor(width) - 1);
   const sourceLines = text.split("\n").map((line) => terminalText(line));
 
-  if (usableWidth < MIN_PROMPT_BOX_WIDTH) {
-    const prefix = color ? `${BOLD_CYAN}›${RESET} ` : "› ";
+  if (usableWidth < MIN_PROMPT_BAR_WIDTH) {
+    const prefix = color ? `${BOLD_ACCENT}›${RESET} ` : "› ";
     return sourceLines
       .map((line, index) => {
         const body = color && line.length > 0 ? `${BOLD}${line}${RESET}` : line;
@@ -135,28 +135,17 @@ export function formatUserPrompt(text: string, width: number, color: boolean): s
       .join("\n");
   }
 
-  const maxTextWidth = usableWidth - 6;
+  const maxTextWidth = Math.max(1, usableWidth - 4);
   const wrapped = sourceLines.flatMap((line) => wrapGraphemes(line, maxTextWidth));
-  const contentWidth = Math.min(
-    maxTextWidth,
-    Math.max(1, ...wrapped.map((line) => displayWidth(line))),
-  );
-  const boxWidth = contentWidth + 6;
-  const topPlain = boxRule("╭", "╮", boxWidth);
-  const bottomPlain = boxRule("╰", "╯", boxWidth);
-  const top = color ? `${CYAN}${topPlain}${RESET}` : topPlain;
-  const bottom = color ? `${CYAN}${bottomPlain}${RESET}` : bottomPlain;
-  const left = color ? `${CYAN}│${RESET} ` : "│ ";
-  const right = color ? ` ${CYAN}│${RESET}` : " │";
+  const bar = color ? `${ACCENT}▎${RESET} ` : "▎ ";
 
-  const rows = wrapped.map((line, index) => {
-    const marker = index === 0
-      ? (color ? `${BOLD_CYAN}›${RESET} ` : "› ")
-      : "  ";
-    const pad = " ".repeat(Math.max(0, contentWidth - displayWidth(line)));
-    const body = color && line.length > 0 ? `${BOLD}${line}${RESET}` : line;
-    return `${left}${marker}${body}${pad}${right}`;
-  });
-
-  return [top, ...rows, bottom].join("\n");
+  return wrapped
+    .map((line, index) => {
+      const marker = index === 0
+        ? (color ? `${BOLD_ACCENT}›${RESET} ` : "› ")
+        : "  ";
+      const body = color && line.length > 0 ? `${BOLD}${line}${RESET}` : line;
+      return `${bar}${marker}${body}`;
+    })
+    .join("\n");
 }

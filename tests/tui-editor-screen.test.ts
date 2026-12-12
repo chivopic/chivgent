@@ -95,9 +95,7 @@ describe("interactive TUI editor", () => {
       await vi.waitFor(() => expect(prompts).toEqual(["hello world"]));
       await vi.waitFor(() => {
         const rendered = screen.visible().join("\n");
-        expect(rendered).toContain("╭───────────────╮");
-        expect(rendered).toContain("│ › hello world │");
-        expect(rendered).toContain("╰───────────────╯");
+        expect(rendered).toContain("▎ › hello world");
       });
       screen.input.write("\u0004");
       expect(await run).toBe(0);

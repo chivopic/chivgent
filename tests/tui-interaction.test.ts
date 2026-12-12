@@ -46,14 +46,16 @@ it("keeps the welcome panel within very narrow and Unicode terminal widths", () 
   }
 });
 
-it("shows the half-block leaf emblem and 3-line summary on wide terminals without session id, provider, or model", () => {
+it("shows the 3-row heavy-box command emblem and 3-line summary on wide terminals without session id, provider, or model", () => {
   const banner = welcome({ version: "test", provider: "openai", model: "gpt-test", cwd: "/project", resumed: false, signedOut: true, width: 80 });
   const lines = banner.split("\n").filter(Boolean);
-  expect(lines).toHaveLength(8);
-  expect(lines[0]).toMatch(/[█▀▄]/);
-  expect(lines[2]).toContain("chivgent vtest");
-  expect(lines[3]).toContain("/project");
-  expect(lines[4]).toContain("→ Connect a model with /login");
+  expect(lines).toHaveLength(3);
+  expect(lines[0]).toContain("┏━━━━━━━┓");
+  expect(lines[1]).toContain("┃ ❯_  ✦ ┃");
+  expect(lines[2]).toContain("┗━━━━━━━┛");
+  expect(lines[0]).toContain("chivgent vtest");
+  expect(lines[1]).toContain("/project");
+  expect(lines[2]).toContain("→ Connect a model with /login");
   expect(banner).not.toContain("╭");
   expect(banner).not.toContain("openai");
   expect(banner).not.toContain("gpt-test");
@@ -61,10 +63,10 @@ it("shows the half-block leaf emblem and 3-line summary on wide terminals withou
   expect(banner).not.toContain("session-");
   expect(banner).not.toContain("\u001b[");
 
-  const trueColored = welcome({ version: "test", provider: "openai", model: "gpt-test", cwd: "/project", resumed: false, signedOut: false, width: 80, color: true, trueColor: true });
+  const trueColored = welcome({ version: "test", provider: "openai", model: "gpt-test", cwd: "/parent/chivgent", resumed: false, signedOut: false, width: 80, color: true, trueColor: true });
   expect(trueColored).toContain("\u001b[38;2;");
   expect(trueColored).toContain("\u001b[1;38;2;");
-  expect(trueColored).toContain("\u001b[2m");
+  expect(trueColored).toContain("\u001b[2m/parent/\u001b[0m\u001b[1mchivgent\u001b[0m");
 
   const ansi256 = welcome({ version: "test", provider: "openai", model: "gpt-test", cwd: "/project", resumed: false, signedOut: false, width: 80, color: true, trueColor: false });
   expect(ansi256).toContain("\u001b[38;5;");
@@ -84,29 +86,29 @@ it("keeps one setup hint or shortcut line and falls back cleanly on narrow termi
   expect(banners[2]).toContain("Set the API URL with /endpoint URL");
   for (const banner of banners) {
     const lines = banner.split("\n").filter(Boolean);
-    expect(lines).toHaveLength(8);
-    expect(lines[3]).toContain("/project");
+    expect(lines).toHaveLength(3);
+    expect(lines[1]).toContain("/project");
     expect(banner).not.toContain("/model · /login · /status · /help");
     expect(banner).not.toContain("gpt-test");
     expect(banner).not.toContain("unknown model");
   }
   const ready = welcome({ ...base, signedOut: false });
   const readyLines = ready.split("\n").filter(Boolean);
-  expect(readyLines).toHaveLength(8);
-  expect(readyLines[2]).toContain("chivgent vtest");
-  expect(readyLines[3]).toContain("/project");
-  expect(readyLines[4]).toContain("/model · /login · /status · /help");
+  expect(readyLines).toHaveLength(3);
+  expect(readyLines[0]).toContain("chivgent vtest");
+  expect(readyLines[1]).toContain("/project");
+  expect(readyLines[2]).toContain("/model · /login · /status · /help");
 
   const compact = welcome({ ...base, signedOut: false, width: 40 });
   expect(compact.split("\n").filter(Boolean)).toEqual(["◆ chivgent vtest", "/project"]);
-  const tightResumed = welcome({ ...base, resumed: true, signedOut: false, width: 45 });
+  const tightResumed = welcome({ ...base, resumed: true, signedOut: false, width: 38 });
   expect(tightResumed.split("\n").filter(Boolean)).toEqual(["◆ chivgent vtest · resumed", "/project"]);
 });
 
 it("keeps the workspace name visible when the welcome path is long", () => {
   const cwd = `/very/long/parent/directory/${"nested/".repeat(8)}chivgent`;
   const banner = welcome({ version: "test", provider: "demo", model: "model", cwd, resumed: false, signedOut: false, width: 44 });
-  const pathLine = banner.split("\n").filter(Boolean)[3] ?? "";
+  const pathLine = banner.split("\n").filter(Boolean)[1] ?? "";
   expect(pathLine).toContain("chivgent");
   expect(pathLine).toContain("…");
   expect(pathLine).not.toContain("/very/long");
@@ -123,7 +125,7 @@ it("keeps the workspace name visible when the welcome path is long", () => {
 it("leaves a home path absolute on the welcome line", () => {
   const cwd = "/home/chiv/developer/chivgent";
   const banner = welcome({ version: "test", provider: "openai", model: "gpt-test", cwd, resumed: false, signedOut: false, width: 80 });
-  expect(banner.split("\n").filter(Boolean)[3]).toContain(cwd);
+  expect(banner.split("\n").filter(Boolean)[1]).toContain(cwd);
   expect(banner).not.toContain("~");
   expect(banner).not.toContain("gpt-test");
 });

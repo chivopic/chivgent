@@ -164,12 +164,20 @@ const PLACEHOLDER = "Ask chivgent to do anything";
 const RESET = "\u001b[0m";
 const DIM = "\u001b[2m";
 const YELLOW = "\u001b[33m";
-const BOLD_CYAN = "\u001b[1;36m";
+const ACCENT = "\u001b[38;5;173m";
+const BOLD_ACCENT = "\u001b[1;38;5;173m";
+
+function styleFooterStatus(status: string): string {
+  const sep = " · ";
+  const idx = status.indexOf(sep);
+  if (idx <= 0) return `${DIM}${status}${RESET}`;
+  return `${ACCENT}${status.slice(0, idx)}${RESET}${DIM}${status.slice(idx)}${RESET}`;
+}
 
 function composeFooter(identity: string | undefined, status: string, columns: number, color = false): string {
   const layout = layoutFooter(identity, status, columns);
   if (!color || layout.status.length === 0) return layout.plain;
-  return `${layout.identity}${layout.gap}${DIM}${layout.status}${RESET}`;
+  return `${layout.identity}${layout.gap}${styleFooterStatus(layout.status)}`;
 }
 
 /** Fixed-height rounded composer viewport; keeps caret in frame on small terminals. */
@@ -227,7 +235,7 @@ export function editorFrame(
     }
     const isCurrentRow = index + first === position.row;
     const marker = isCurrentRow ? "› " : "  ";
-    const styledMarker = color && isCurrentRow ? `${BOLD_CYAN}›${RESET} ` : marker;
+    const styledMarker = color && isCurrentRow ? `${BOLD_ACCENT}›${RESET} ` : marker;
     const gutterCells = displayWidth(left) + displayWidth(marker);
     const row = placeholder
       ? closeBox(styledLeft, `${styledMarker}${color ? `${DIM}${fitLine(PLACEHOLDER, inputWidth)}${RESET}` : fitLine(PLACEHOLDER, inputWidth)}`, innerWidth, styledRight)
@@ -248,7 +256,7 @@ export function editorFrame(
     const text = fitLine(`  ${isSelected ? "›" : " "} ${item.label || `/${item.value}`}`, lineWidth);
     if (!color) return text;
     if (isSelected && text.startsWith("  ›")) {
-      return `  ${BOLD_CYAN}›${RESET}${text.slice(3)}`;
+      return `  ${BOLD_ACCENT}›${RESET}${text.slice(3)}`;
     }
     return `${DIM}${text}${RESET}`;
   });
