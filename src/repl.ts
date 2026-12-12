@@ -210,6 +210,7 @@ export const BUILT_IN_COMMANDS = [
   "compact",
   "permissions",
   "model",
+  "reviewer",
   "adopt",
   "login",
   "logout",
@@ -235,6 +236,7 @@ export const BUILT_IN_DESCRIPTIONS: Readonly<Record<string, string>> = {
   clear: "clear transcript in current session",
   compact: "summarise older history for the model",
   permissions: "inspect or change permission policy",
+  reviewer: "set a session reviewer for @reviewer",
   adopt: "send a selected external reference with a request",
   model: "choose or switch provider and model",
   login: "add, replace, or inspect API key / subscription",
@@ -253,7 +255,8 @@ const HELP = `Commands:
   /diff [--staged|patch]  Review workspace Git changes (or latest patch)
   /clear     Start a new transcript in the same session
   @PROVIDER/MODEL QUESTION  Ask once without sharing history or tools
-  /adopt R1 REQUEST  Send a reference to the main model after confirmation
+  /reviewer [PROVIDER/MODEL|clear]  Configure @reviewer QUESTION (rich TUI Git review)
+  /adopt R1[.1] REQUEST  Send a reference to the main model after confirmation
   /model [PROVIDER/MODEL]  Choose or switch provider and model (aliases: /provider, /endpoint)
   /login [PROVIDER]        Manage API keys or subscription sign-in
   /logout [PROVIDER]       Remove saved API key or sign out of subscription
@@ -1497,7 +1500,8 @@ export async function runRepl(options: ReplOptions): Promise<number> {
       if (consultations.matches(trimmed, options.providers)) {
         try {
           line = await consultations.handle(trimmed, options.providers, {
-            write, confirm: confirmConsultation, run: runConsultation,
+            write, confirm: confirmConsultation, run: runConsultation, workspace: activeSession.cwd,
+            diff: tuiInput ? () => (options.gitDiffReader ?? readLiveGitDiff)(activeSession.cwd, "head") : undefined,
           });
         } catch (error) {
           // Provider errors can include credentials or the original request body.
