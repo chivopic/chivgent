@@ -15,7 +15,7 @@
 
 chivgent 是运行在当前目录里的本地 coding agent：读项目、改文件、在沙箱里跑命令、随时恢复会话，模型使用你自己的 API Key 或 ChatGPT/xAI 订阅。
 
-![chivgent 终端 TUI 预览](product-media/cli/01-terminal-tui.png)
+![chivgent 首页，显示当前目录、输入框、模型和权限模式](product-media/cli/01-terminal-tui.png)
 
 ## 快速开始
 
@@ -28,6 +28,16 @@ chivgent "入口在哪？"                                             # 只读�
 chivgent --permission-mode workspace "跑测试并修掉"               # 工作区编辑 + 沙箱命令
 chivgent --provider deepseek "讲讲 src/"                         # 指定供应商
 chivgent --continue                                              # 恢复当前目录上次会话
+```
+
+### 从源码启动
+
+使用 Node.js 22 或更高版本，在仓库根目录运行以下命令即可体验当前分支的 TUI。
+
+```bash
+npm ci
+npm run build
+node dist/cli.js
 ```
 
 ## 权限与安全
@@ -72,7 +82,7 @@ Electron 桌面应用（`npm run desktop:dev`）复用同一本地 Agent，提�
 
 ## 文档与开发
 
-- [1.2.1 发布说明](docs/release-1.2.1.md) · [架构](docs/architecture.md) · [Shell 安全](docs/shell-sandbox.md) · [网页搜索](docs/web-search.md) · [订阅登录](docs/subscription-oauth.md)
+- [1.2.2 发布说明](docs/release-1.2.2.md) · [架构](docs/architecture.md) · [Shell 安全](docs/shell-sandbox.md) · [网页搜索](docs/web-search.md) · [订阅登录](docs/subscription-oauth.md)
 - [TUI](docs/tui.md) · [桌面版](docs/desktop-architecture.md) · [Evals](docs/evals.md) · [扩展与远程会话](docs/extensions-and-remote.md)
 
 ```bash
